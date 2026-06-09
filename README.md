@@ -95,3 +95,7 @@ These checks are not a replacement for official Peppol Schematron validation, bu
 ## Release notes
 
 The app version is shown in the Qt top bar. User-facing changes are tracked in `RELEASE_NOTES.md`; update it whenever the app version changes.
+
+## License
+
+This project is source-available for noncommercial use under the PolyForm Noncommercial License 1.0.0. Commercial use requires separate permission.

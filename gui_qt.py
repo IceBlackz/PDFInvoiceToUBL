@@ -1,0 +1,1559 @@
+"""Qt front-end for Invoice AI."""
+
+from __future__ import annotations
+
+import json
+import sys
+import traceback
+from pathlib import Path
+
+try:
+    from PySide6.QtCore import QEvent, QMimeData, QPoint, Qt, QThread, QTimer, Signal
+    from PySide6.QtGui import QBrush, QColor, QDrag, QImage, QPainter, QPen, QPixmap
+    from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+        QCheckBox,
+        QComboBox,
+        QDialog,
+        QFileDialog,
+        QFormLayout,
+        QFrame,
+        QGridLayout,
+        QGroupBox,
+        QHBoxLayout,
+        QHeaderView,
+        QLabel,
+        QLineEdit,
+        QMainWindow,
+        QMessageBox,
+        QPushButton,
+        QScrollArea,
+        QSizePolicy,
+        QSpinBox,
+        QSplitter,
+        QStatusBar,
+        QTableWidget,
+        QTableWidgetItem,
+        QTabWidget,
+        QTextEdit,
+        QVBoxLayout,
+        QWidget,
+    )
+except ModuleNotFoundError as exc:
+    raise SystemExit(
+        "PySide6 is not installed.\n\n"
+        "Install/update dependencies from PowerShell:\n"
+        "  .\\.venv\\Scripts\\Activate.ps1\n"
+        "  python -m pip install -r requirements.txt\n\n"
+        "Then run:\n"
+        "  python gui_qt.py"
+    ) from exc
+
+from app_config import (
+    APP_VERSION,
+    DEFAULT_MODEL,
+    ENUM_FIELDS_DATA,
+    HEADER_SECTIONS_DEF,
+    ITEM_COLS_DEF,
+    MANDATORY,
+    RELEASE_NOTES_FILE,
+    TAX_COLS_DEF,
+    enum_display_to_code,
+    get_enum_values,
+    load_config,
+    sanitise_amount,
+    sanitise_pct,
+    save_config,
+    to_float,
+    STRINGS,
+)
+
+
+APP_DIR = Path(__file__).parent
+PREVIEW_RENDER_SCALE = 1.35
+
+STYLE = """
+QMainWindow, QWidget {
+    background: #17181b;
+    color: #f5f7fa;
+    font-family: "Segoe UI";
+    font-size: 10pt;
+}
+QFrame#TopBar, QFrame#BottomBar, QToolBar {
+    background: #111214;
+    border: 0;
+}
+QLabel#Brand {
+    color: #2dd4bf;
+    font-size: 15pt;
+    font-weight: 700;
+}
+QLabel#Hint {
+    background: #262018;
+    color: #f5f7fa;
+    padding: 7px 10px;
+    border: 1px solid #3f3f46;
+}
+QLabel#SectionTitle {
+    color: #2dd4bf;
+    font-weight: 700;
+    padding-top: 4px;
+}
+QLineEdit, QComboBox, QTextEdit, QTableWidget {
+    background: #24262b;
+    color: #f5f7fa;
+    border: 1px solid #3f3f46;
+    selection-background-color: #0f766e;
+    selection-color: #ffffff;
+}
+QLineEdit, QComboBox {
+    min-height: 28px;
+    padding: 4px 6px;
+}
+QLineEdit:focus, QComboBox:focus, QTextEdit:focus, QTableWidget:focus {
+    border: 1px solid #2dd4bf;
+}
+QLineEdit[dropTarget="true"] {
+    border: 2px solid #38bdf8;
+    background: #12313f;
+}
+QPushButton {
+    background: #2b2d31;
+    color: #e5e7eb;
+    border: 1px solid #3f3f46;
+    padding: 7px 12px;
+    font-weight: 700;
+}
+QPushButton:hover {
+    background: #34363b;
+}
+QPushButton:disabled {
+    background: #27272a;
+    color: #94a3b8;
+}
+QPushButton[class="primary"] {
+    background: #0f766e;
+    color: #ffffff;
+}
+QPushButton[class="primary"]:hover {
+    background: #115e59;
+}
+QPushButton[class="success"] {
+    background: #166534;
+    color: #ffffff;
+}
+QPushButton[class="success"]:hover {
+    background: #14532d;
+}
+QPushButton[class="danger"] {
+    background: #9f1239;
+    color: #ffffff;
+}
+QPushButton[class="danger"]:hover {
+    background: #881337;
+}
+QPushButton[class="warn"] {
+    background: #92400e;
+    color: #ffffff;
+}
+QPushButton[class="warn"]:hover {
+    background: #78350f;
+}
+QTabWidget::pane {
+    border: 1px solid #3f3f46;
+}
+QTabBar::tab {
+    background: #2b2d31;
+    color: #cbd5e1;
+    padding: 8px 14px;
+    margin-right: 1px;
+}
+QTabBar::tab:selected {
+    background: #0f766e;
+    color: #ffffff;
+}
+QHeaderView::section {
+    background: #111214;
+    color: #2dd4bf;
+    border: 0;
+    padding: 6px;
+    font-weight: 700;
+}
+QTableWidget {
+    gridline-color: #3f3f46;
+    alternate-background-color: #202124;
+}
+QScrollArea {
+    border: 0;
+}
+QSplitter::handle {
+    background: #3f3f46;
+}
+QStatusBar {
+    background: #111214;
+    color: #cbd5e1;
+}
+"""
+
+
+def make_button(text: str, kind: str = "") -> QPushButton:
+    btn = QPushButton(text)
+    if kind:
+        btn.setProperty("class", kind)
+    btn.setCursor(Qt.PointingHandCursor)
+    return btn
+
+
+def show_copyable_error(parent: QWidget, title: str, message: str):
+    dialog = QDialog(parent)
+    dialog.setWindowTitle(title)
+    dialog.resize(760, 440)
+
+    layout = QVBoxLayout(dialog)
+    heading = QLabel(title)
+    heading.setObjectName("SectionTitle")
+    layout.addWidget(heading)
+
+    details = QTextEdit()
+    details.setReadOnly(True)
+    details.setLineWrapMode(QTextEdit.NoWrap)
+    details.setPlainText(message)
+    layout.addWidget(details, 1)
+
+    row = QHBoxLayout()
+    row.addStretch(1)
+    copy = make_button("Copy")
+    copy.clicked.connect(lambda: QApplication.clipboard().setText(details.toPlainText()))
+    close = make_button("Close", "primary")
+    close.clicked.connect(dialog.accept)
+    row.addWidget(copy)
+    row.addWidget(close)
+    layout.addLayout(row)
+
+    dialog.exec()
+
+
+class AutoOpenComboBox(QComboBox):
+    """Combo box that opens the dropdown as soon as the user enters/clicks it."""
+
+    def __init__(self):
+        super().__init__()
+        self._line_edit_filter_installed = False
+        self._suppress_focus_open = False
+        self._popup_visible = False
+        self.view().installEventFilter(self)
+        self.view().viewport().installEventFilter(self)
+
+    def setEditable(self, editable: bool):
+        super().setEditable(editable)
+        if editable and self.lineEdit() and not self._line_edit_filter_installed:
+            self.lineEdit().installEventFilter(self)
+            self._line_edit_filter_installed = True
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self._suppress_focus_open = False
+
+    def mousePressEvent(self, event):
+        if self._popup_visible or self.view().isVisible():
+            self.hidePopup()
+            self._suppress_focus_open = True
+            event.accept()
+            return
+        super().mousePressEvent(event)
+        self._open_soon()
+
+    def eventFilter(self, obj, event):
+        if obj in (self.view(), self.view().viewport()) and event.type() == QEvent.MouseButtonPress:
+            global_pos = event.globalPosition().toPoint()
+            local_pos = self.mapFromGlobal(global_pos)
+            if self.rect().contains(local_pos):
+                self.hidePopup()
+                self._suppress_focus_open = True
+                return True
+        if obj is self.lineEdit():
+            if event.type() == QEvent.FocusIn:
+                self._suppress_focus_open = False
+            elif event.type() == QEvent.MouseButtonPress:
+                if self._popup_visible or self.view().isVisible():
+                    self.hidePopup()
+                    self._suppress_focus_open = True
+                    return True
+                self._open_soon()
+        return super().eventFilter(obj, event)
+
+    def showPopup(self):
+        self._popup_visible = True
+        super().showPopup()
+
+    def hidePopup(self):
+        super().hidePopup()
+        self._popup_visible = False
+
+    def _open_soon(self):
+        if self.isEnabled():
+            QTimer.singleShot(0, self._show_if_closed)
+
+    def _show_if_closed(self):
+        if self.isEnabled() and not self._popup_visible and not self.view().isVisible():
+            self.showPopup()
+
+
+class PreviewLabel(QLabel):
+    """PDF preview image with draggable text boxes from pdfplumber words."""
+
+    def __init__(self, text: str = ""):
+        super().__init__(text)
+        self.words: list[dict] = []
+        self.word_rects: list[tuple[dict, tuple[float, float, float, float]]] = []
+        self.drag_start = QPoint()
+        self.overlay_offset = QPoint(0, 0)
+        self.hover_index = -1
+        self.drag_index = -1
+        self.show_boxes = True
+        self.setMouseTracking(True)
+
+    def set_word_boxes(self, words: list[dict] | None, page_size: tuple[float, float] | None, display_size):
+        self.words = words or []
+        self.word_rects = []
+        if not self.words or not page_size:
+            return
+        page_w, page_h = page_size
+        if not page_w or not page_h:
+            return
+        sx = display_size.width() / page_w
+        sy = display_size.height() / page_h
+        for word in self.words:
+            try:
+                rect = (
+                    float(word["x0"]) * sx,
+                    float(word["top"]) * sy,
+                    float(word["x1"]) * sx,
+                    float(word["bottom"]) * sy,
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+            self.word_rects.append((word, rect))
+        self.update()
+
+    def set_show_boxes(self, show: bool):
+        self.show_boxes = show
+        self.update()
+
+    def set_overlay_offset(self, x: int, y: int):
+        self.overlay_offset = QPoint(int(x), int(y))
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self.show_boxes or not self.word_rects or not self.pixmap():
+            return
+        offset = self._pixmap_offset() + self.overlay_offset
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, False)
+        for index, (_word, rect) in enumerate(self.word_rects):
+            x0, y0, x1, y1 = rect
+            if index == self.drag_index:
+                pen = QPen(QColor(56, 189, 248, 245), 3)
+                fill = QColor(56, 189, 248, 70)
+            elif index == self.hover_index:
+                pen = QPen(QColor(250, 204, 21, 235), 2)
+                fill = QColor(250, 204, 21, 55)
+            else:
+                pen = QPen(QColor(45, 212, 191, 185), 1)
+                fill = QColor(45, 212, 191, 22)
+            painter.setPen(pen)
+            painter.setBrush(fill)
+            painter.drawRect(
+                int(offset.x() + x0),
+                int(offset.y() + y0),
+                max(1, int(x1 - x0)),
+                max(1, int(y1 - y0)),
+            )
+        painter.end()
+
+    def mouseMoveEvent(self, event):
+        if not event.buttons() & Qt.LeftButton:
+            self._set_hover_at(event.position().toPoint())
+            return super().mouseMoveEvent(event)
+        if (event.position().toPoint() - self.drag_start).manhattanLength() < 6:
+            return
+        index = self._word_index_at(self.drag_start)
+        text = self._text_for_index_or_line(index, self.drag_start)
+        if not text:
+            return super().mouseMoveEvent(event)
+        self.drag_index = index
+        self.hover_index = index
+        self.update()
+        mime = QMimeData()
+        mime.setText(text)
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        drag.exec(Qt.CopyAction)
+        self.drag_index = -1
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.drag_start = event.position().toPoint()
+            self._set_hover_at(self.drag_start)
+        super().mousePressEvent(event)
+
+    def leaveEvent(self, event):
+        self.hover_index = -1
+        self.update()
+        super().leaveEvent(event)
+
+    def _pixmap_offset(self) -> QPoint:
+        pix = self.pixmap()
+        if not pix:
+            return QPoint(0, 0)
+        display_size = self._pixmap_display_size()
+        x = 0
+        y = 0
+        if self.alignment() & Qt.AlignHCenter:
+            x = max(0, (self.width() - display_size.width()) // 2)
+        elif self.alignment() & Qt.AlignRight:
+            x = max(0, self.width() - display_size.width())
+        if self.alignment() & Qt.AlignVCenter:
+            y = max(0, (self.height() - display_size.height()) // 2)
+        elif self.alignment() & Qt.AlignBottom:
+            y = max(0, self.height() - display_size.height())
+        return QPoint(x, y)
+
+    def _pixmap_display_size(self):
+        pix = self.pixmap()
+        if not pix:
+            return self.size()
+        dpr = pix.devicePixelRatio() or 1.0
+        return pix.size() / dpr
+
+    def _point_on_pixmap(self, point: QPoint) -> tuple[float, float]:
+        offset = self._pixmap_offset()
+        offset += self.overlay_offset
+        return point.x() - offset.x(), point.y() - offset.y()
+
+    def _word_index_at(self, point: QPoint) -> int:
+        x, y = self._point_on_pixmap(point)
+        for index, (_word, rect) in enumerate(self.word_rects):
+            x0, y0, x1, y1 = rect
+            if x0 - 3 <= x <= x1 + 3 and y0 - 3 <= y <= y1 + 3:
+                return index
+        return -1
+
+    def _set_hover_at(self, point: QPoint):
+        index = self._word_index_at(point)
+        if index != self.hover_index:
+            self.hover_index = index
+            self.update()
+
+    def _text_for_index_or_line(self, index: int, point: QPoint) -> str:
+        if index >= 0:
+            return str(self.word_rects[index][0].get("text", "")).strip()
+        x, y = self._point_on_pixmap(point)
+        line_words = []
+        for word, rect in self.word_rects:
+            x0, y0, x1, y1 = rect
+            if y0 - 4 <= y <= y1 + 4:
+                line_words.append((x0, word))
+        line_words.sort(key=lambda item: item[0])
+        return " ".join(str(word.get("text", "")).strip() for _x, word in line_words if word.get("text"))
+
+
+class DropTableWidget(QTableWidget):
+    """Table widget that accepts text dropped from the PDF preview."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
+        self.setDragDropMode(QAbstractItemView.DropOnly)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasText():
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasText():
+            index = self.indexAt(event.position().toPoint())
+            if index.isValid():
+                self.setCurrentCell(index.row(), index.column())
+            event.acceptProposedAction()
+        else:
+            super().dragMoveEvent(event)
+
+    def dropEvent(self, event):
+        if not event.mimeData().hasText():
+            return super().dropEvent(event)
+        index = self.indexAt(event.position().toPoint())
+        if not index.isValid():
+            return
+        row, col = index.row(), index.column()
+        item = self.item(row, col)
+        if item is None:
+            item = QTableWidgetItem("")
+            self.setItem(row, col, item)
+        if item.flags() & Qt.ItemIsEditable:
+            item.setText(event.mimeData().text().strip())
+            self.setCurrentCell(row, col)
+        event.acceptProposedAction()
+
+
+class DropLineEdit(QLineEdit):
+    """Line edit with a visible highlight while PDF text is dragged over it."""
+
+    def __init__(self):
+        super().__init__()
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasText():
+            self._set_drop_highlight(True)
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dragLeaveEvent(self, event):
+        self._set_drop_highlight(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event):
+        if event.mimeData().hasText():
+            self.setText(event.mimeData().text().strip())
+            self._set_drop_highlight(False)
+            event.acceptProposedAction()
+        else:
+            super().dropEvent(event)
+
+    def _set_drop_highlight(self, active: bool):
+        self.setProperty("dropTarget", active)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+
+class ExtractWorker(QThread):
+    status = Signal(str)
+    done = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, path: str, llm_config: dict):
+        super().__init__()
+        self.path = path
+        self.llm_config = llm_config
+
+    def run(self):
+        try:
+            from extractor import extract_invoice, load_corrections
+
+            n = len(load_corrections())
+            provider = self.llm_config.get("label") or self.llm_config.get("provider") or "LLM"
+            model = self.llm_config.get("model") or DEFAULT_MODEL
+            self.status.emit(f"Running {provider} / {model} with {n} reviewed example(s)...")
+            data = extract_invoice(self.path, self.llm_config)
+            self.done.emit(data)
+        except Exception:
+            self.failed.emit(traceback.format_exc())
+
+
+class InvoiceQtApp(QMainWindow):
+    def __init__(self, preload: str | None = None):
+        super().__init__()
+        cfg = load_config()
+        self.lang = cfg.get("lang", "en")
+        self.llm_config = dict(cfg.get("llm", {}))
+        self.invoice_path = preload or ""
+        self.current_model = cfg.get("last_model", DEFAULT_MODEL)
+        self.overlay_dx = int(cfg.get("overlay_dx", 0) or 0)
+        self.overlay_dy = int(cfg.get("overlay_dy", 0) or 0)
+        self.gpu_info = None
+        self.recommended_model = None
+        self.raw_text = ""
+        self.extracted: dict = {}
+        self.page_images: list[QPixmap] = []
+        self.page_words: list[list[dict] | None] = []
+        self.page_sizes: list[tuple[float, float] | None] = []
+        self.current_page = 0
+        self.zoom = 1.0
+        self.ubl_xml = ""
+        self.fields: dict[str, QLineEdit | QComboBox] = {}
+        self.tax_rows: list[dict] = []
+        self.item_rows: list[dict] = []
+        self.worker: ExtractWorker | None = None
+
+        self.setWindowTitle(f"Invoice AI v{APP_VERSION} - Qt")
+        self.resize(1560, 900)
+        self.setMinimumSize(1100, 680)
+        self._build_ui()
+        self._refresh_actions()
+        self._refresh_training_count()
+        if preload:
+            self.path_edit.setText(preload)
+            self._load_preview(preload)
+        QTimer.singleShot(50, self._startup_checks)
+
+    def s(self, key: str, *args):
+        val = STRINGS.get(self.lang, STRINGS["en"]).get(key, STRINGS["en"].get(key, key))
+        return val.format(*args) if args else val
+
+    def _build_ui(self):
+        root = QWidget()
+        root_layout = QVBoxLayout(root)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+        self.setCentralWidget(root)
+
+        root_layout.addWidget(self._build_topbar())
+        self.hint_label = QLabel(self.s("hint_start"))
+        self.hint_label.setObjectName("Hint")
+        self.hint_label.setWordWrap(True)
+        root_layout.addWidget(self.hint_label)
+
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.addWidget(self._build_preview_panel())
+        splitter.addWidget(self._build_tabs())
+        splitter.setSizes([560, 1000])
+        root_layout.addWidget(splitter, 1)
+
+        root_layout.addWidget(self._build_bottombar())
+        status = QStatusBar()
+        self.setStatusBar(status)
+        self.status_label = QLabel(self.s("status_start"))
+        status.addWidget(self.status_label, 1)
+
+    def _startup_checks(self):
+        self._refresh_models_async()
+        self._detect_gpu_async()
+
+    def _current_llm_config(self) -> dict:
+        from extractor import normalise_llm_config
+
+        provider = self.provider_combo.currentData() if hasattr(self, "provider_combo") else None
+        config = {
+            "provider": provider,
+            "base_url": self.server_url_edit.text().strip() if hasattr(self, "server_url_edit") else "",
+            "api_key": self.api_key_edit.text() if hasattr(self, "api_key_edit") else "",
+            "model": self.model_combo.currentText().strip() if hasattr(self, "model_combo") else self.current_model,
+        }
+        return normalise_llm_config(config)
+
+    def _save_llm_config_from_ui(self):
+        if not hasattr(self, "model_combo"):
+            return
+        llm = self._current_llm_config()
+        self.llm_config = llm
+        self.current_model = llm["model"]
+        save_config({"llm": llm, "last_model": llm["model"]})
+
+    def _provider_changed(self):
+        from extractor import LLM_PROVIDER_PRESETS, normalise_llm_config
+
+        provider = self.provider_combo.currentData()
+        preset = LLM_PROVIDER_PRESETS.get(provider, LLM_PROVIDER_PRESETS["ollama"])
+        current_model = self.model_combo.currentText().strip() if hasattr(self, "model_combo") else self.current_model
+        llm = normalise_llm_config(
+            {
+                "provider": provider,
+                "base_url": preset["base_url"],
+                "api_key": preset.get("api_key", ""),
+                "model": current_model or DEFAULT_MODEL,
+            }
+        )
+        self.server_url_edit.setText(llm["base_url"])
+        self.api_key_edit.setText(llm.get("api_key", ""))
+        self._save_llm_config_from_ui()
+        self._set_status(f"Server set to {llm['label']} at {llm['base_url']}")
+
+    def _build_topbar(self):
+        bar = QFrame()
+        bar.setObjectName("TopBar")
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(8)
+
+        brand = QLabel("Invoice AI")
+        brand.setObjectName("Brand")
+        layout.addWidget(brand)
+        version = QLabel(f"v{APP_VERSION}")
+        version.setToolTip("Application version")
+        layout.addWidget(version)
+
+        self.path_edit = QLineEdit(self.invoice_path)
+        self.path_edit.setPlaceholderText("Choose an invoice PDF or image...")
+        layout.addWidget(self.path_edit, 2)
+
+        browse = make_button(self.s("browse"))
+        browse.clicked.connect(self._browse_file)
+        layout.addWidget(browse)
+
+        self.extract_btn = make_button(self.s("extract"), "success")
+        self.extract_btn.clicked.connect(self._run_extraction)
+        layout.addWidget(self.extract_btn)
+
+        from extractor import LLM_PROVIDER_PRESETS, normalise_llm_config
+
+        current_llm = normalise_llm_config(self.llm_config, self.current_model)
+        layout.addWidget(QLabel("Server:"))
+        self.provider_combo = AutoOpenComboBox()
+        self.provider_keys = list(LLM_PROVIDER_PRESETS.keys())
+        for key in self.provider_keys:
+            self.provider_combo.addItem(LLM_PROVIDER_PRESETS[key]["label"], key)
+        self.provider_combo.setCurrentIndex(max(0, self.provider_keys.index(current_llm["provider"]) if current_llm["provider"] in self.provider_keys else 0))
+        self.provider_combo.currentIndexChanged.connect(self._provider_changed)
+        layout.addWidget(self.provider_combo)
+
+        self.server_url_edit = QLineEdit(current_llm["base_url"])
+        self.server_url_edit.setMinimumWidth(230)
+        self.server_url_edit.editingFinished.connect(self._save_llm_config_from_ui)
+        layout.addWidget(self.server_url_edit)
+
+        self.api_key_edit = QLineEdit(current_llm.get("api_key", ""))
+        self.api_key_edit.setPlaceholderText("API key")
+        self.api_key_edit.setEchoMode(QLineEdit.Password)
+        self.api_key_edit.setMaximumWidth(130)
+        self.api_key_edit.editingFinished.connect(self._save_llm_config_from_ui)
+        layout.addWidget(self.api_key_edit)
+
+        layout.addWidget(QLabel(self.s("model_lbl")))
+        self.model_combo = AutoOpenComboBox()
+        self.model_combo.addItem(current_llm["model"])
+        self.model_combo.setMinimumWidth(250)
+        self.model_combo.currentTextChanged.connect(lambda _text: self._save_llm_config_from_ui())
+        layout.addWidget(self.model_combo)
+
+        refresh = make_button(self.s("refresh"))
+        refresh.clicked.connect(self._refresh_models_async)
+        layout.addWidget(refresh)
+
+        test = make_button("Test")
+        test.clicked.connect(self._test_llm_connection)
+        layout.addWidget(test)
+
+        notes = make_button("Notes")
+        notes.clicked.connect(self._show_release_notes)
+        layout.addWidget(notes)
+
+        self.gpu_label = QLabel("")
+        layout.addWidget(self.gpu_label)
+        self.training_label = QLabel("")
+        layout.addWidget(self.training_label)
+
+        layout.addStretch(1)
+        for code in ("en", "nl"):
+            btn = make_button(code.upper(), "primary" if code == self.lang else "")
+            btn.clicked.connect(lambda checked=False, c=code: self._switch_lang(c))
+            layout.addWidget(btn)
+        return bar
+
+    def _build_preview_panel(self):
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(8, 8, 8, 8)
+        top = QHBoxLayout()
+        top.addWidget(QLabel(self.s("preview_title")))
+        top.addStretch(1)
+        self.prev_btn = make_button(self.s("prev_page"))
+        self.prev_btn.clicked.connect(self._prev_page)
+        self.page_label = QLabel("")
+        self.next_btn = make_button(self.s("next_page"))
+        self.next_btn.clicked.connect(self._next_page)
+        top.addWidget(self.prev_btn)
+        top.addWidget(self.page_label)
+        top.addWidget(self.next_btn)
+        layout.addLayout(top)
+
+        zoom_row = QHBoxLayout()
+        zoom_row.addWidget(QLabel(self.s("zoom_lbl")))
+        self.zoom_combo = AutoOpenComboBox()
+        for label, value in (("50%", 0.5), ("75%", 0.75), ("100%", 1.0), ("150%", 1.5), ("200%", 2.0)):
+            self.zoom_combo.addItem(label, value)
+        self.zoom_combo.setCurrentIndex(2)
+        self.zoom_combo.currentIndexChanged.connect(self._set_zoom_from_combo)
+        zoom_row.addWidget(self.zoom_combo)
+        self.highlight_check = QCheckBox(self.s("highlight_lbl"))
+        self.highlight_check.setChecked(True)
+        self.highlight_check.stateChanged.connect(lambda _state: self.preview.set_show_boxes(self.highlight_check.isChecked()))
+        zoom_row.addWidget(self.highlight_check)
+
+        zoom_row.addWidget(QLabel("Box X:"))
+        self.overlay_x_spin = QSpinBox()
+        self.overlay_x_spin.setRange(-80, 80)
+        self.overlay_x_spin.setValue(self.overlay_dx)
+        self.overlay_x_spin.setToolTip("Move PDF text boxes left/right in preview pixels.")
+        self.overlay_x_spin.valueChanged.connect(self._overlay_offset_changed)
+        zoom_row.addWidget(self.overlay_x_spin)
+
+        zoom_row.addWidget(QLabel("Y:"))
+        self.overlay_y_spin = QSpinBox()
+        self.overlay_y_spin.setRange(-80, 80)
+        self.overlay_y_spin.setValue(self.overlay_dy)
+        self.overlay_y_spin.setToolTip("Move PDF text boxes up/down in preview pixels.")
+        self.overlay_y_spin.valueChanged.connect(self._overlay_offset_changed)
+        zoom_row.addWidget(self.overlay_y_spin)
+
+        reset_boxes = make_button("Reset")
+        reset_boxes.setToolTip("Reset PDF text-box alignment offset.")
+        reset_boxes.clicked.connect(self._reset_overlay_offset)
+        zoom_row.addWidget(reset_boxes)
+        zoom_row.addStretch(1)
+        layout.addLayout(zoom_row)
+
+        self.preview = PreviewLabel("Open an invoice to see a preview here")
+        self.preview.setAlignment(Qt.AlignCenter)
+        self.preview.setToolTip("Drag boxed PDF text into a field or table cell.")
+        self.preview.setStyleSheet("background:#303033; color:#cbd5e1;")
+        self.preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.preview)
+        layout.addWidget(scroll, 1)
+        return panel
+
+    def _build_tabs(self):
+        self.tabs = QTabWidget()
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+        self.details_tab = self._build_details_tab()
+        self.tax_tab = self._build_tax_tab()
+        self.items_tab = self._build_items_tab()
+        self.checks_tab = self._build_checks_tab()
+        self.ubl_tab = self._build_ubl_tab()
+        self.training_tab = self._build_training_tab()
+        self.tabs.addTab(self.details_tab, self.s("tab_details").strip())
+        self.tabs.addTab(self.tax_tab, self.s("tab_tax").strip())
+        self.tabs.addTab(self.items_tab, self.s("tab_items").strip())
+        self.tabs.addTab(self.checks_tab, self.s("tab_checks").strip())
+        self.tabs.addTab(self.ubl_tab, self.s("tab_ubl").strip())
+        self.tabs.addTab(self.training_tab, self.s("tab_training").strip())
+        return self.tabs
+
+    def _build_details_tab(self):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        body = QWidget()
+        grid = QGridLayout(body)
+        grid.setContentsMargins(14, 12, 14, 12)
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(10)
+        col = row = 0
+        for section_key, fields in HEADER_SECTIONS_DEF:
+            group = QGroupBox(self.s("sections")[section_key])
+            form = QFormLayout(group)
+            form.setLabelAlignment(Qt.AlignRight)
+            for key, san_fn, mandatory in fields:
+                if key in ENUM_FIELDS_DATA:
+                    widget = AutoOpenComboBox()
+                    values, tip = get_enum_values(key, self.lang)
+                    widget.addItems(values)
+                    widget.setEditable(True)
+                    widget.setToolTip(tip)
+                else:
+                    widget = DropLineEdit()
+                    if san_fn:
+                        widget.editingFinished.connect(lambda w=widget, f=san_fn: w.setText(f(w.text())))
+                if isinstance(widget, QComboBox) and widget.lineEdit():
+                    widget.lineEdit().setAcceptDrops(True)
+                widget.setObjectName(key)
+                widget.textChanged.connect(self._mark_dirty) if isinstance(widget, QLineEdit) else widget.currentTextChanged.connect(self._mark_dirty)
+                self.fields[key] = widget
+                label = ("* " if mandatory else "") + self.s("fields")[key]
+                form.addRow(label, widget)
+            grid.addWidget(group, row, col)
+            col += 1
+            if col >= 2:
+                col = 0
+                row += 1
+        scroll.setWidget(body)
+        return scroll
+
+    def _build_tax_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.addWidget(QLabel(self.s("info_tax")))
+        row = QHBoxLayout()
+        row.addStretch(1)
+        add = make_button(self.s("add_tax"))
+        add.clicked.connect(self._add_tax_row)
+        delete = make_button(self.s("del_tax"), "danger")
+        delete.clicked.connect(self._delete_tax_row)
+        row.addWidget(add)
+        row.addWidget(delete)
+        layout.addLayout(row)
+        self.tax_table = DropTableWidget(0, len(TAX_COLS_DEF))
+        self.tax_table.setHorizontalHeaderLabels([self.s("tax_cols")[c[0]] for c in TAX_COLS_DEF])
+        self.tax_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.tax_table.itemChanged.connect(self._tax_item_changed)
+        layout.addWidget(self.tax_table, 1)
+        return tab
+
+    def _build_items_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.addWidget(QLabel(self.s("info_items")))
+        row = QHBoxLayout()
+        row.addStretch(1)
+        add = make_button(self.s("add_item"))
+        add.clicked.connect(self._add_item_row)
+        delete = make_button(self.s("del_item"), "danger")
+        delete.clicked.connect(self._delete_item_row)
+        row.addWidget(add)
+        row.addWidget(delete)
+        layout.addLayout(row)
+        self.items_table = DropTableWidget(0, len(ITEM_COLS_DEF))
+        self.items_table.setHorizontalHeaderLabels([self.s("item_cols")[c[0]] for c in ITEM_COLS_DEF])
+        self.items_table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        self.items_table.horizontalHeader().setStretchLastSection(True)
+        self.items_table.itemChanged.connect(self._item_changed)
+        layout.addWidget(self.items_table, 1)
+        return tab
+
+    def _build_checks_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        top = QHBoxLayout()
+        top.addWidget(QLabel(self.s("checks_hint")))
+        top.addStretch(1)
+        run = make_button(self.s("run_checks_btn"), "success")
+        run.clicked.connect(self._run_checks)
+        top.addWidget(run)
+        layout.addLayout(top)
+        self.checks_table = QTableWidget(0, 3)
+        self.checks_table.setHorizontalHeaderLabels(["Check", "Status", "Detail"])
+        self.checks_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.checks_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        layout.addWidget(self.checks_table, 1)
+        return tab
+
+    def _build_ubl_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.addWidget(QLabel(self.s("info_ubl")))
+        self.ubl_text = QTextEdit()
+        self.ubl_text.setReadOnly(True)
+        self.ubl_text.setLineWrapMode(QTextEdit.NoWrap)
+        layout.addWidget(self.ubl_text, 1)
+        return tab
+
+    def _build_training_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.addWidget(QLabel(self.s("training_info")))
+        actions = QHBoxLayout()
+        actions.addStretch(1)
+        refresh = make_button(self.s("training_refresh"))
+        refresh.clicked.connect(self._refresh_training_list)
+        delete = make_button(self.s("training_delete"), "danger")
+        delete.clicked.connect(self._delete_training_entry)
+        clean = make_button(self.s("training_clean"), "warn")
+        clean.clicked.connect(self._clean_training_entries)
+        actions.addWidget(refresh)
+        actions.addWidget(delete)
+        actions.addWidget(clean)
+        layout.addLayout(actions)
+        self.training_table = QTableWidget(0, 6)
+        self.training_table.setHorizontalHeaderLabels(["#", "Supplier", "Invoice #", "Date", "Total", "Lines"])
+        self.training_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.training_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        layout.addWidget(self.training_table, 1)
+        self._refresh_training_list()
+        return tab
+
+    def _build_bottombar(self):
+        bar = QFrame()
+        bar.setObjectName("BottomBar")
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(12, 8, 12, 8)
+        self.save_training_btn = make_button(self.s("save_training"))
+        self.save_training_btn.clicked.connect(self._save_training)
+        self.run_checks_btn = make_button(self.s("run_checks"))
+        self.run_checks_btn.clicked.connect(self._run_checks)
+        self.generate_btn = make_button(self.s("generate_ubl"), "success")
+        self.generate_btn.clicked.connect(self._generate_ubl)
+        self.save_ubl_btn = make_button(self.s("save_ubl"), "primary")
+        self.save_ubl_btn.clicked.connect(self._save_ubl_as)
+        for button in (self.save_training_btn, self.run_checks_btn, self.generate_btn, self.save_ubl_btn):
+            layout.addWidget(button)
+        layout.addStretch(1)
+        layout.addWidget(QLabel(self.s("footer")))
+        return bar
+
+    def _set_status(self, text: str):
+        self.status_label.setText(text)
+
+    def _set_hint(self, key: str):
+        self.hint_label.setText(self.s(key))
+
+    def _show_release_notes(self):
+        text = RELEASE_NOTES_FILE.read_text(encoding="utf-8") if RELEASE_NOTES_FILE.exists() else "No release notes found."
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Invoice AI v{APP_VERSION} - Release notes")
+        dialog.resize(820, 620)
+
+        layout = QVBoxLayout(dialog)
+        title = QLabel(f"Invoice AI v{APP_VERSION}")
+        title.setObjectName("SectionTitle")
+        layout.addWidget(title)
+
+        notes = QTextEdit()
+        notes.setReadOnly(True)
+        notes.setLineWrapMode(QTextEdit.WidgetWidth)
+        try:
+            notes.setMarkdown(text)
+        except Exception:
+            notes.setPlainText(text)
+        layout.addWidget(notes, 1)
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        copy = make_button("Copy")
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(text))
+        close = make_button("Close", "primary")
+        close.clicked.connect(dialog.accept)
+        row.addWidget(copy)
+        row.addWidget(close)
+        layout.addLayout(row)
+        dialog.exec()
+
+    def _overlay_offset_changed(self, *_):
+        if not hasattr(self, "preview"):
+            return
+        self.overlay_dx = self.overlay_x_spin.value()
+        self.overlay_dy = self.overlay_y_spin.value()
+        self.preview.set_overlay_offset(self.overlay_dx, self.overlay_dy)
+        save_config({"overlay_dx": self.overlay_dx, "overlay_dy": self.overlay_dy})
+        self._set_status(f"Text-box alignment: X {self.overlay_dx}, Y {self.overlay_dy}")
+
+    def _reset_overlay_offset(self):
+        self.overlay_x_spin.setValue(0)
+        self.overlay_y_spin.setValue(0)
+        self._overlay_offset_changed()
+
+    def _refresh_actions(self):
+        has_data = bool(self.extracted)
+        self.save_training_btn.setEnabled(has_data)
+        self.run_checks_btn.setEnabled(has_data)
+        self.generate_btn.setEnabled(has_data)
+        self.save_ubl_btn.setEnabled(has_data)
+
+    def _mark_dirty(self, *_):
+        if self.extracted:
+            self._set_hint("hint_training")
+
+    def _browse_file(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select invoice",
+            "",
+            "Invoices (*.pdf *.jpg *.jpeg *.png *.bmp *.tiff);;All files (*.*)",
+        )
+        if not path:
+            return
+        self.invoice_path = path
+        self.path_edit.setText(path)
+        self.extracted = {}
+        self.ubl_xml = ""
+        self._refresh_actions()
+        self._set_hint("hint_file")
+        self._load_preview(path)
+
+    def _load_preview(self, path: str):
+        try:
+            suffix = Path(path).suffix.lower()
+            self.page_images.clear()
+            self.page_words.clear()
+            self.page_sizes.clear()
+            if suffix == ".pdf":
+                import pdfplumber
+                import pypdfium2 as pdfium
+
+                doc = pdfium.PdfDocument(path)
+                for page in doc:
+                    pil = page.render(scale=PREVIEW_RENDER_SCALE).to_pil().convert("RGBA")
+                    image = QImage(pil.tobytes(), pil.width, pil.height, pil.width * 4, QImage.Format_RGBA8888).copy()
+                    self.page_images.append(QPixmap.fromImage(image))
+                try:
+                    with pdfplumber.open(path) as pdf:
+                        self.page_words = [page.extract_words() or [] for page in pdf.pages]
+                        self.page_sizes = [(float(page.width), float(page.height)) for page in pdf.pages]
+                except Exception:
+                    self.page_words = [None] * len(self.page_images)
+                    self.page_sizes = [None] * len(self.page_images)
+            else:
+                from PIL import Image
+
+                pil = Image.open(path).convert("RGBA")
+                image = QImage(pil.tobytes(), pil.width, pil.height, pil.width * 4, QImage.Format_RGBA8888).copy()
+                self.page_images.append(QPixmap.fromImage(image))
+                self.page_words = [None]
+                self.page_sizes = [None]
+            self.current_page = 0
+            self._render_current_page()
+        except Exception:
+            show_copyable_error(self, "Preview failed", traceback.format_exc())
+
+    def _render_current_page(self):
+        if not self.page_images:
+            return
+        pix = self.page_images[self.current_page]
+        scaled = pix.scaled(
+            int(pix.width() * self.zoom),
+            int(pix.height() * self.zoom),
+            Qt.KeepAspectRatio,
+            Qt.SmoothTransformation,
+        )
+        words = self.page_words[self.current_page] if self.current_page < len(self.page_words) else None
+        page_size = self.page_sizes[self.current_page] if self.current_page < len(self.page_sizes) else None
+        self.preview.setPixmap(scaled)
+        display_size = scaled.size() / (scaled.devicePixelRatio() or 1.0)
+        self.preview.set_word_boxes(words, page_size, display_size)
+        self.preview.set_overlay_offset(self.overlay_dx, self.overlay_dy)
+        self.preview.set_show_boxes(self.highlight_check.isChecked())
+        self.preview.resize(display_size)
+        self.page_label.setText(self.s("preview_page", self.current_page + 1, len(self.page_images)))
+        self.prev_btn.setEnabled(self.current_page > 0)
+        self.next_btn.setEnabled(self.current_page < len(self.page_images) - 1)
+
+    def _set_zoom_from_combo(self):
+        self.zoom = float(self.zoom_combo.currentData())
+        self._render_current_page()
+
+    def _prev_page(self):
+        if self.current_page > 0:
+            self.current_page -= 1
+            self._render_current_page()
+
+    def _next_page(self):
+        if self.current_page < len(self.page_images) - 1:
+            self.current_page += 1
+            self._render_current_page()
+
+    def _run_extraction(self):
+        path = self.path_edit.text().strip()
+        if not path:
+            QMessageBox.warning(self, "", self.s("no_file"))
+            return
+        if not Path(path).exists():
+            show_copyable_error(self, "File not found", self.s("not_found", path))
+            return
+        self.invoice_path = path
+        self.extract_btn.setEnabled(False)
+        self.extract_btn.setText(self.s("extracting"))
+        self._set_hint("hint_extracting")
+        self._set_status("Starting extraction...")
+        llm = self._current_llm_config()
+        self._save_llm_config_from_ui()
+        self.worker = ExtractWorker(path, llm)
+        self.worker.status.connect(self._set_status)
+        self.worker.done.connect(self._extraction_done)
+        self.worker.failed.connect(self._extraction_failed)
+        self.worker.start()
+
+    def _extraction_done(self, data: dict):
+        self.raw_text = data.pop("_raw_text", "")
+        self.extracted = data
+        self.extract_btn.setEnabled(True)
+        self.extract_btn.setText(self.s("extract"))
+        self._populate_form()
+        self._set_status(self.s("status_done"))
+        self._set_hint("hint_details")
+        self._refresh_actions()
+        self._refresh_training_count()
+
+    def _extraction_failed(self, message: str):
+        self.extract_btn.setEnabled(True)
+        self.extract_btn.setText(self.s("extract"))
+        self._set_status(self.s("status_error", message))
+        show_copyable_error(self, "Extraction failed", message)
+
+    def _populate_form(self):
+        for _, fields in HEADER_SECTIONS_DEF:
+            for key, san_fn, _ in fields:
+                value = self.extracted.get(key) or ""
+                if value in ("null", None):
+                    value = ""
+                if san_fn and value:
+                    value = san_fn(str(value))
+                widget = self.fields.get(key)
+                if isinstance(widget, QComboBox):
+                    widget.setCurrentText(str(value) if value else "")
+                elif isinstance(widget, QLineEdit):
+                    widget.setText(str(value) if value else "")
+
+        self.tax_rows = [
+            {
+                "rate": sanitise_pct(row.get("rate", "")),
+                "base": sanitise_amount(row.get("base", "")),
+                "amount": sanitise_amount(row.get("amount", "")),
+            }
+            for row in (self.extracted.get("tax_lines") or [])
+        ]
+        self.item_rows = []
+        for item in self.extracted.get("line_items") or []:
+            row = {}
+            for cid, _, _ in ITEM_COLS_DEF:
+                if cid in ("unit_price", "net_amount"):
+                    row[cid] = sanitise_amount(item.get(cid, ""))
+                elif cid in ("discount_pct", "discount_unit", "vat_rate"):
+                    row[cid] = sanitise_pct(item.get(cid, ""))
+                elif cid == "net_incl_vat":
+                    row[cid] = ""
+                else:
+                    row[cid] = str(item.get(cid, "") or "")
+            self.item_rows.append(self._recalc_item(row))
+        self._refresh_tax_table()
+        self._refresh_items_table()
+        self._run_checks(switch_tab=False)
+        self.tabs.setCurrentIndex(0)
+
+    def _refresh_tax_table(self):
+        self.tax_table.blockSignals(True)
+        self.tax_table.setRowCount(len(self.tax_rows))
+        for row_idx, row in enumerate(self.tax_rows):
+            for col_idx, (key, _, _) in enumerate(TAX_COLS_DEF):
+                self.tax_table.setItem(row_idx, col_idx, QTableWidgetItem(str(row.get(key, ""))))
+        self.tax_table.blockSignals(False)
+
+    def _refresh_items_table(self):
+        self.items_table.blockSignals(True)
+        self.items_table.setRowCount(len(self.item_rows))
+        for row_idx, row in enumerate(self.item_rows):
+            for col_idx, (key, _, _) in enumerate(ITEM_COLS_DEF):
+                item = QTableWidgetItem(str(row.get(key, "")))
+                if key == "net_incl_vat":
+                    item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                    item.setForeground(QBrush(QColor("#cbd5e1")))
+                self.items_table.setItem(row_idx, col_idx, item)
+        self.items_table.blockSignals(False)
+
+    def _tax_item_changed(self, item: QTableWidgetItem):
+        row = item.row()
+        col = item.column()
+        if row >= len(self.tax_rows):
+            return
+        key = TAX_COLS_DEF[col][0]
+        value = sanitise_pct(item.text()) if key == "rate" else sanitise_amount(item.text())
+        self.tax_rows[row][key] = value
+        self._mark_dirty()
+
+    def _item_changed(self, item: QTableWidgetItem):
+        row = item.row()
+        col = item.column()
+        if row >= len(self.item_rows):
+            return
+        key = ITEM_COLS_DEF[col][0]
+        if key == "net_incl_vat":
+            return
+        value = item.text()
+        if key in ("unit_price", "net_amount"):
+            value = sanitise_amount(value)
+        elif key in ("discount_pct", "discount_unit", "vat_rate"):
+            value = sanitise_pct(value)
+        self.item_rows[row][key] = value
+        self.item_rows[row] = self._recalc_item(self.item_rows[row])
+        self._refresh_items_table()
+        self._mark_dirty()
+
+    def _add_tax_row(self):
+        self.tax_rows.append({"rate": "", "base": "", "amount": ""})
+        self._refresh_tax_table()
+        self._mark_dirty()
+
+    def _delete_tax_row(self):
+        row = self.tax_table.currentRow()
+        if 0 <= row < len(self.tax_rows):
+            self.tax_rows.pop(row)
+            self._refresh_tax_table()
+            self._mark_dirty()
+
+    def _add_item_row(self):
+        self.item_rows.append({key: "" for key, _, _ in ITEM_COLS_DEF})
+        self._refresh_items_table()
+        self._mark_dirty()
+
+    def _delete_item_row(self):
+        row = self.items_table.currentRow()
+        if 0 <= row < len(self.item_rows):
+            self.item_rows.pop(row)
+            self._refresh_items_table()
+            self._mark_dirty()
+
+    def _recalc_item(self, row: dict) -> dict:
+        try:
+            price = to_float(row.get("unit_price", ""))
+            qty = to_float(row.get("quantity", ""))
+            pct = to_float(row.get("discount_pct", ""))
+            dpu = to_float(row.get("discount_unit", ""))
+            if price and qty:
+                if pct and not dpu:
+                    row["discount_unit"] = f"{price * pct / 100:.4g}"
+                elif dpu and not pct:
+                    row["discount_pct"] = f"{dpu / price * 100:.4g}"
+                net = (price - to_float(row.get("discount_unit", ""))) * qty
+                row["net_amount"] = f"{net:.2f}"
+                row["net_incl_vat"] = f"{net * (1 + to_float(row.get('vat_rate', '')) / 100):.2f}"
+        except Exception:
+            pass
+        return row
+
+    def _collect_all(self) -> dict:
+        data = {}
+        for _, fields in HEADER_SECTIONS_DEF:
+            for key, san_fn, _ in fields:
+                widget = self.fields.get(key)
+                value = widget.currentText().strip() if isinstance(widget, QComboBox) else widget.text().strip()
+                if key in ENUM_FIELDS_DATA:
+                    value = enum_display_to_code(value)
+                elif san_fn and value:
+                    value = san_fn(value)
+                data[key] = value or None
+        data["tax_lines"] = [
+            {
+                "rate": sanitise_pct(row.get("rate")),
+                "base": sanitise_amount(row.get("base")),
+                "amount": sanitise_amount(row.get("amount")),
+            }
+            for row in self.tax_rows
+        ]
+        computed = {"net_incl_vat", "discount_unit"}
+        data["line_items"] = [{k: v for k, v in row.items() if k not in computed} for row in self.item_rows]
+        return data
+
+    def _run_checks(self, switch_tab: bool = True):
+        if not self.extracted:
+            return
+        from invoice_checks import validate_invoice_data
+
+        issues = validate_invoice_data(self._collect_all())
+        self.checks_table.setRowCount(len(issues))
+        colors = {"error": "#fb7185", "warn": "#facc15", "ok": "#34d399"}
+        for row, issue in enumerate(issues):
+            values = [issue["code"], issue["severity"], issue["message"]]
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setForeground(QBrush(QColor(colors.get(issue["severity"], "#f5f7fa"))))
+                self.checks_table.setItem(row, col, item)
+        if not issues:
+            self.checks_table.setRowCount(1)
+            self.checks_table.setItem(0, 0, QTableWidgetItem("OK"))
+            self.checks_table.setItem(0, 1, QTableWidgetItem("ok"))
+            self.checks_table.setItem(0, 2, QTableWidgetItem("No internal invoice-data issues found."))
+        if switch_tab:
+            self.tabs.setCurrentIndex(3)
+            self._set_hint("hint_checks")
+
+    def _generate_ubl(self):
+        if not self.extracted:
+            return
+        data = self._collect_all()
+        from invoice_checks import validate_invoice_data
+
+        errors = [issue for issue in validate_invoice_data(data) if issue["severity"] == "error"]
+        if errors:
+            preview = "\n".join(f"- {issue['message']}" for issue in errors[:8])
+            if len(errors) > 8:
+                preview += f"\n- ... and {len(errors) - 8} more"
+            if QMessageBox.question(
+                self,
+                "Invoice checks",
+                f"Invoice data has errors and may not produce valid UBL.\n\n{preview}\n\nGenerate anyway?",
+            ) != QMessageBox.Yes:
+                return
+        from ubl_builder import build_ubl, ubl_to_string
+
+        self.ubl_xml = ubl_to_string(build_ubl(data))
+        self.ubl_text.setPlainText(self.ubl_xml)
+        self.tabs.setCurrentIndex(4)
+        self._set_status(self.s("ubl_gen_ok"))
+        self._set_hint("hint_done")
+
+    def _save_ubl_as(self):
+        if not self.ubl_xml:
+            self._generate_ubl()
+            if not self.ubl_xml:
+                return
+        stem = Path(self.invoice_path).stem if self.invoice_path else "invoice"
+        path, _ = QFileDialog.getSaveFileName(self, "Save UBL XML", f"{stem}_ubl.xml", "XML files (*.xml)")
+        if path:
+            Path(path).write_text(self.ubl_xml, encoding="utf-8")
+            self._set_status(f"UBL saved to {path}")
+
+    def _save_training(self):
+        if not self.extracted:
+            QMessageBox.information(self, "", self.s("nothing_to_save"))
+            return
+        if QMessageBox.question(self, self.s("save_reviewed_title"), self.s("save_reviewed_confirm")) != QMessageBox.Yes:
+            return
+        from extractor import load_corrections, save_correction
+
+        save_correction(self.raw_text, self.extracted, self._collect_all())
+        self._refresh_training_count()
+        self._refresh_training_list()
+        QMessageBox.information(self, self.s("save_ok"), self.s("save_reviewed_done", len(load_corrections())))
+
+    def _refresh_training_count(self):
+        try:
+            from extractor import load_corrections
+
+            n = len(load_corrections())
+            suffix = "s" if n != 1 and self.lang == "en" else ""
+            self.training_label.setText(self.s("training_lbl", n, suffix))
+        except Exception:
+            self.training_label.setText("")
+
+    def _refresh_training_list(self):
+        if not hasattr(self, "training_table"):
+            return
+        try:
+            from extractor import load_corrections
+
+            examples = load_corrections()
+        except Exception:
+            examples = []
+        self.training_examples = examples
+        self.training_table.setRowCount(len(examples))
+        for row, example in enumerate(examples):
+            corr = example.get("correct_output") or example.get("corrected") or example.get("extracted") or {}
+            values = [
+                row + 1,
+                corr.get("supplier_name") or "?",
+                corr.get("invoice_id") or "?",
+                corr.get("issue_date") or "?",
+                corr.get("total_incl_vat") or "?",
+                len(corr.get("line_items") or []),
+            ]
+            for col, value in enumerate(values):
+                self.training_table.setItem(row, col, QTableWidgetItem(str(value)))
+
+    def _delete_training_entry(self):
+        row = self.training_table.currentRow()
+        if row < 0 or row >= len(getattr(self, "training_examples", [])):
+            return
+        if QMessageBox.question(self, "Delete training example", "Delete selected reviewed example?") != QMessageBox.Yes:
+            return
+        from extractor import CORRECTIONS_FILE, load_corrections
+
+        selected = self.training_examples[row]
+        examples = [entry for entry in load_corrections() if entry != selected]
+        CORRECTIONS_FILE.write_text(json.dumps(examples, ensure_ascii=False, indent=2), encoding="utf-8")
+        self._refresh_training_count()
+        self._refresh_training_list()
+
+    def _clean_training_entries(self):
+        from audit_training import _clean_entries, _write_cleaned
+        from extractor import load_corrections
+
+        examples = load_corrections()
+        cleaned, stats = _clean_entries(examples)
+        remove_count = len(examples) - len(cleaned)
+        if remove_count <= 0:
+            QMessageBox.information(self, self.s("training_cleanup"), self.s("training_none_bad"))
+            return
+        if QMessageBox.question(self, self.s("training_cleanup"), self.s("training_confirm", remove_count)) != QMessageBox.Yes:
+            return
+        _write_cleaned(cleaned, stats)
+        self._refresh_training_count()
+        self._refresh_training_list()
+
+    def _refresh_models_async(self):
+        from extractor import filter_invoice_text_models, list_llm_models, recommend_model
+
+        llm = self._current_llm_config()
+        try:
+            models = list_llm_models(llm)
+        except Exception as exc:
+            self._set_status(f"Could not list {llm['label']} models: {exc}")
+            models = []
+        text_models = filter_invoice_text_models(models)
+        self.model_combo.clear()
+        if text_models:
+            self.model_combo.addItems(text_models)
+            suggested = recommend_model(text_models, (self.gpu_info or {}).get("vram_mb"))
+            target = llm["model"] if llm["model"] in text_models else suggested or text_models[0]
+            self.model_combo.setCurrentText(target)
+            hidden = len(models) - len(text_models)
+            suffix = f" ({hidden} non-text model(s) hidden)" if hidden else ""
+            self._set_status(f"{llm['label']}: {len(text_models)} suitable text model(s){suffix}: {', '.join(text_models)}")
+        elif models:
+            self.model_combo.addItems(models)
+            self._set_status(
+                f"{llm['label']}: no suitable invoice text models found. "
+                "Install qwen2.5:7b or ministral-3:3b; vision/embedding/coder models may fail."
+            )
+        else:
+            self.model_combo.addItem(llm["model"] or DEFAULT_MODEL)
+        self._save_llm_config_from_ui()
+
+    def _test_llm_connection(self):
+        from extractor import list_llm_models
+
+        llm = self._current_llm_config()
+        try:
+            models = list_llm_models(llm)
+        except Exception:
+            show_copyable_error(
+                self,
+                "Server test failed",
+                f"Could not connect to {llm['label']} at {llm['base_url']}.\n\n{traceback.format_exc()}",
+            )
+            return
+        QMessageBox.information(
+            self,
+            "Server test",
+            f"Connected to {llm['label']} at {llm['base_url']}.\n\nModels found: {len(models)}",
+        )
+
+    def _detect_gpu_async(self):
+        try:
+            from extractor import detect_gpu, recommend_model
+
+            info = detect_gpu()
+            self.gpu_info = info
+            models = [self.model_combo.itemText(i) for i in range(self.model_combo.count())]
+            suggested = recommend_model(models, info.get("vram_mb")) if models else None
+            if info.get("has_gpu"):
+                text = f"{info.get('gpu_name')} ({info.get('vram')})"
+                if suggested:
+                    text += f" | suggested: {suggested}"
+                self.gpu_label.setText(text)
+                if suggested and not self.model_combo.currentText().strip():
+                    self.model_combo.setCurrentText(suggested)
+            else:
+                self.gpu_label.setText(self.s("cpu_only"))
+        except Exception:
+            self.gpu_label.setText("")
+
+    def _switch_lang(self, lang: str):
+        save_config({"lang": lang})
+        QMessageBox.information(self, "Language", "Restart the Qt app to apply language changes cleanly.")
+
+    def _on_tab_changed(self, index: int):
+        if not self.extracted:
+            self._set_hint("hint_file" if self.invoice_path else "hint_start")
+            return
+        hints = {
+            0: "hint_details",
+            1: "hint_tax",
+            2: "hint_items",
+            3: "hint_checks",
+            4: "hint_ubl",
+            5: "hint_training",
+        }
+        self._set_hint(hints.get(index, "hint_details"))
+
+
+def main(argv: list[str] | None = None) -> int:
+    app = QApplication(argv or sys.argv)
+    app.setStyleSheet(STYLE)
+    preload = sys.argv[1] if len(sys.argv) > 1 else None
+    window = InvoiceQtApp(preload)
+    window.setAttribute(Qt.WA_DeleteOnClose, False)
+    app._invoice_window = window
+    window.show()
+    print("Invoice AI Qt started. Close the window to return to PowerShell.")
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,47 @@
+.venv/
+.venv*/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+*.log
+
+# Local app state and private learning examples
+.invoice_ai_config.json
+corrections.json
+corrections.before-cleanup.json
+
+# Local invoices and generated invoice exports can contain private data.
+*.pdf
+*.PDF
+*.jpg
+*.jpeg
+*.png
+*.bmp
+*.tiff
+*.webp
+*.xml
+
+# Large local model files
+models/
+*.gguf
+*.onnx
+*.bin
+*.safetensors
+
+# Generated output
+*_ubl.xml
+dist/
+build/
+*.spec
+
+# Editor and OS noise
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Installer leftovers
+OllamaSetup.exe

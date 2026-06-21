@@ -8,6 +8,17 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..")
 Set-Location $RepoRoot
 
+function Invoke-Checked {
+    param(
+        [string]$FilePath,
+        [string[]]$Arguments
+    )
+    & $FilePath @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "$FilePath exited with code $LASTEXITCODE"
+    }
+}
+
 if ($Python -eq "py") {
     $PythonArgs = @("-$PythonVersion")
 } else {
@@ -16,11 +27,14 @@ if ($Python -eq "py") {
 
 if (-not $Version) {
     $Version = (& $Python @PythonArgs -c "from app_config import APP_VERSION; print(APP_VERSION)").Trim()
+    if ($LASTEXITCODE -ne 0) {
+        throw "$Python exited with code $LASTEXITCODE"
+    }
 }
 
-& $Python @PythonArgs -m pip install --upgrade pip
-& $Python @PythonArgs -m pip install -r requirements.txt -r requirements-build.txt
-& $Python @PythonArgs -m PyInstaller packaging\invoice_ai.spec --clean --noconfirm
+Invoke-Checked $Python ($PythonArgs + @("-m", "pip", "install", "--upgrade", "pip"))
+Invoke-Checked $Python ($PythonArgs + @("-m", "pip", "install", "-r", "requirements.txt", "-r", "requirements-build.txt"))
+Invoke-Checked $Python ($PythonArgs + @("-m", "PyInstaller", "packaging\invoice_ai.spec", "--clean", "--noconfirm"))
 
 $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
 if (-not $iscc) {
@@ -36,6 +50,6 @@ if (-not $isccPath) {
 }
 
 New-Item -ItemType Directory -Force -Path release | Out-Null
-& $isccPath "/DAppVersion=$Version" packaging\windows\InvoiceAI.iss
+Invoke-Checked $isccPath @("/DAppVersion=$Version", "packaging\windows\InvoiceAI.iss")
 
 Write-Host "Built release\InvoiceAI-$Version-windows-x64-setup.exe"

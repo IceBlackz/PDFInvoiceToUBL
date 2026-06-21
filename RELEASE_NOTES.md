@@ -1,5 +1,21 @@
 # Release Notes
 
+## 0.10.0 - Installers And Updates
+
+Released during development.
+
+### Added
+
+- GitHub Releases updater check in the Qt app, with a manual Update button and background polling.
+- User-confirmed installer download/open flow for Windows `.exe` and Debian/Ubuntu `.deb` assets.
+- Skip-version memory so dismissed updates do not keep interrupting the user.
+- First-class OpenAI API provider using the Responses API, with `OPENAI_API_KEY` fallback.
+- Batch invoice selection/review tab with previous/next navigation and save-and-next workflow.
+- Configurable UBL output filenames built from invoice number, supplier, invoice date, buyer reference, order reference, or source filename.
+- PyInstaller build spec shared by Windows and Linux packaging.
+- Windows Inno Setup installer script and Debian package build script.
+- GitHub Actions workflow to build and publish release installer assets from version tags.
+
 ## 0.9.0 - Qt Review Workflow
 
 Released during development.
@@ -33,4 +49,3 @@ Released during development.
 - Invoice validation helpers and regression tests.
 - Training-data audit tooling.
 - Improved UBL totals, tax lines, addresses, references, and line discounts.
-

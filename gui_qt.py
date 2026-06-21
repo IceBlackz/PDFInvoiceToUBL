@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 import sys
 import traceback
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 try:
-    from PySide6.QtCore import QEvent, QMimeData, QPoint, Qt, QThread, QTimer, Signal
-    from PySide6.QtGui import QBrush, QColor, QDrag, QImage, QPainter, QPen, QPixmap
+    from PySide6.QtCore import QEvent, QMimeData, QPoint, Qt, QThread, QTimer, QUrl, Signal
+    from PySide6.QtGui import QBrush, QColor, QDesktopServices, QDrag, QImage, QPainter, QPen, QPixmap
     from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -68,6 +69,7 @@ from app_config import (
     to_float,
     STRINGS,
 )
+from output_naming import DEFAULT_OUTPUT_BLOCKS, OUTPUT_NAME_BLOCKS, build_output_filename
 
 
 APP_DIR = Path(__file__).parent
@@ -558,13 +560,59 @@ class ExtractWorker(QThread):
             self.failed.emit(traceback.format_exc())
 
 
+class UpdateCheckWorker(QThread):
+    done = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, current_version: str, repo: str):
+        super().__init__()
+        self.current_version = current_version
+        self.repo = repo
+
+    def run(self):
+        try:
+            from updater import check_for_update
+
+            self.done.emit(check_for_update(self.current_version, self.repo))
+        except Exception:
+            self.failed.emit(traceback.format_exc())
+
+
+class UpdateDownloadWorker(QThread):
+    done = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, asset):
+        super().__init__()
+        self.asset = asset
+
+    def run(self):
+        try:
+            from updater import download_asset
+
+            self.done.emit(str(download_asset(self.asset)))
+        except Exception:
+            self.failed.emit(traceback.format_exc())
+
+
 class InvoiceQtApp(QMainWindow):
     def __init__(self, preload: str | None = None):
         super().__init__()
+        from updater import DEFAULT_RELEASE_REPO
+
         cfg = load_config()
         self.lang = cfg.get("lang", "en")
         self.llm_config = dict(cfg.get("llm", {}))
+        self.update_config = dict(cfg.get("updates", {}))
+        self.update_repo = self.update_config.get("repo") or DEFAULT_RELEASE_REPO
         self.invoice_path = preload or ""
+        self.batch_items: list[dict] = []
+        self.current_batch_index = -1
+        saved_blocks = cfg.get("output_blocks") or DEFAULT_OUTPUT_BLOCKS
+        allowed_blocks = {key for key, _label in OUTPUT_NAME_BLOCKS}
+        self.output_blocks = [block for block in saved_blocks if block in allowed_blocks] or list(DEFAULT_OUTPUT_BLOCKS)
+        self.output_dir = cfg.get("output_dir", "")
+        self._refreshing_batch_table = False
         self.current_model = cfg.get("last_model", DEFAULT_MODEL)
         self.overlay_dx = int(cfg.get("overlay_dx", 0) or 0)
         self.overlay_dy = int(cfg.get("overlay_dy", 0) or 0)
@@ -582,6 +630,10 @@ class InvoiceQtApp(QMainWindow):
         self.tax_rows: list[dict] = []
         self.item_rows: list[dict] = []
         self.worker: ExtractWorker | None = None
+        self.update_worker: UpdateCheckWorker | None = None
+        self.update_download_worker: UpdateDownloadWorker | None = None
+        self.update_info = None
+        self.update_timer: QTimer | None = None
 
         self.setWindowTitle(f"Invoice AI v{APP_VERSION} - Qt")
         self.resize(1560, 900)
@@ -627,6 +679,16 @@ class InvoiceQtApp(QMainWindow):
     def _startup_checks(self):
         self._refresh_models_async()
         self._detect_gpu_async()
+        self._start_update_service()
+
+    def _start_update_service(self):
+        if self.update_config.get("enabled", True) is False:
+            return
+        QTimer.singleShot(6000, lambda: self._check_for_updates(manual=False))
+        self.update_timer = QTimer(self)
+        self.update_timer.setInterval(6 * 60 * 60 * 1000)
+        self.update_timer.timeout.connect(lambda: self._check_for_updates(manual=False))
+        self.update_timer.start()
 
     def _current_llm_config(self) -> dict:
         from extractor import normalise_llm_config
@@ -653,15 +715,18 @@ class InvoiceQtApp(QMainWindow):
 
         provider = self.provider_combo.currentData()
         preset = LLM_PROVIDER_PRESETS.get(provider, LLM_PROVIDER_PRESETS["ollama"])
+        previous_provider = self.llm_config.get("provider")
         current_model = self.model_combo.currentText().strip() if hasattr(self, "model_combo") else self.current_model
-        llm = normalise_llm_config(
-            {
-                "provider": provider,
-                "base_url": preset["base_url"],
-                "api_key": preset.get("api_key", ""),
-                "model": current_model or DEFAULT_MODEL,
-            }
-        )
+        if previous_provider and previous_provider != provider:
+            current_model = preset.get("default_model") or DEFAULT_MODEL
+        config = {
+            "provider": provider,
+            "base_url": preset["base_url"],
+            "model": current_model or preset.get("default_model") or DEFAULT_MODEL,
+        }
+        if preset.get("api_key"):
+            config["api_key"] = preset["api_key"]
+        llm = normalise_llm_config(config)
         self.server_url_edit.setText(llm["base_url"])
         self.api_key_edit.setText(llm.get("api_key", ""))
         self._save_llm_config_from_ui()
@@ -735,6 +800,11 @@ class InvoiceQtApp(QMainWindow):
         notes = make_button("Notes")
         notes.clicked.connect(self._show_release_notes)
         layout.addWidget(notes)
+
+        updates = make_button("Update")
+        updates.setToolTip("Check GitHub Releases for a newer installer.")
+        updates.clicked.connect(lambda: self._check_for_updates(manual=True))
+        layout.addWidget(updates)
 
         self.gpu_label = QLabel("")
         layout.addWidget(self.gpu_label)
@@ -820,12 +890,14 @@ class InvoiceQtApp(QMainWindow):
         self.items_tab = self._build_items_tab()
         self.checks_tab = self._build_checks_tab()
         self.ubl_tab = self._build_ubl_tab()
+        self.batch_tab = self._build_batch_tab()
         self.training_tab = self._build_training_tab()
         self.tabs.addTab(self.details_tab, self.s("tab_details").strip())
         self.tabs.addTab(self.tax_tab, self.s("tab_tax").strip())
         self.tabs.addTab(self.items_tab, self.s("tab_items").strip())
         self.tabs.addTab(self.checks_tab, self.s("tab_checks").strip())
         self.tabs.addTab(self.ubl_tab, self.s("tab_ubl").strip())
+        self.tabs.addTab(self.batch_tab, "Batch")
         self.tabs.addTab(self.training_tab, self.s("tab_training").strip())
         return self.tabs
 
@@ -936,6 +1008,63 @@ class InvoiceQtApp(QMainWindow):
         layout.addWidget(self.ubl_text, 1)
         return tab
 
+    def _build_batch_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.addWidget(QLabel("Select multiple invoices, review each one, then save UBL files with a consistent output name."))
+
+        actions = QHBoxLayout()
+        add = make_button("Add PDFs", "primary")
+        add.clicked.connect(self._browse_file)
+        remove = make_button("Remove", "danger")
+        remove.clicked.connect(self._remove_current_batch_item)
+        self.batch_prev_btn = make_button("Previous")
+        self.batch_prev_btn.clicked.connect(self._previous_batch_item)
+        self.batch_next_btn = make_button("Next")
+        self.batch_next_btn.clicked.connect(self._next_batch_item)
+        self.batch_save_next_btn = make_button("Save UBL & Next", "success")
+        self.batch_save_next_btn.clicked.connect(lambda: self._save_current_ubl_to_output_dir(advance=True))
+        for button in (add, remove, self.batch_prev_btn, self.batch_next_btn, self.batch_save_next_btn):
+            actions.addWidget(button)
+        actions.addStretch(1)
+        layout.addLayout(actions)
+
+        folder_row = QHBoxLayout()
+        folder_row.addWidget(QLabel("Output folder:"))
+        self.output_dir_edit = QLineEdit(self.output_dir)
+        self.output_dir_edit.setPlaceholderText("Defaults to the source invoice folder")
+        self.output_dir_edit.editingFinished.connect(self._output_dir_changed)
+        folder_row.addWidget(self.output_dir_edit, 1)
+        choose_folder = make_button("Choose")
+        choose_folder.clicked.connect(self._choose_output_dir)
+        folder_row.addWidget(choose_folder)
+        layout.addLayout(folder_row)
+
+        blocks_row = QHBoxLayout()
+        blocks_row.addWidget(QLabel("Output name:"))
+        self.output_block_checks: dict[str, QCheckBox] = {}
+        for key, label in OUTPUT_NAME_BLOCKS:
+            check = QCheckBox(label)
+            check.setChecked(key in self.output_blocks)
+            check.stateChanged.connect(self._output_blocks_changed)
+            self.output_block_checks[key] = check
+            blocks_row.addWidget(check)
+        blocks_row.addStretch(1)
+        layout.addLayout(blocks_row)
+
+        self.batch_table = QTableWidget(0, 4)
+        self.batch_table.setHorizontalHeaderLabels(["#", "File", "Status", "Output name"])
+        self.batch_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.batch_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.batch_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.batch_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        self.batch_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.batch_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.batch_table.itemSelectionChanged.connect(self._batch_selection_changed)
+        layout.addWidget(self.batch_table, 1)
+        self._refresh_batch_table()
+        return tab
+
     def _build_training_tab(self):
         tab = QWidget()
         layout = QVBoxLayout(tab)
@@ -1016,6 +1145,118 @@ class InvoiceQtApp(QMainWindow):
         layout.addLayout(row)
         dialog.exec()
 
+    def _updates_config(self) -> dict:
+        return dict(load_config().get("updates", {}))
+
+    def _save_updates_config(self, update: dict):
+        config = self._updates_config()
+        config.update(update)
+        self.update_config = config
+        save_config({"updates": config})
+
+    def _should_auto_check_for_updates(self) -> bool:
+        config = self._updates_config()
+        if config.get("enabled", True) is False:
+            return False
+        last = str(config.get("last_check_utc") or "")
+        if not last:
+            return True
+        try:
+            checked_at = datetime.fromisoformat(last.replace("Z", "+00:00"))
+        except ValueError:
+            return True
+        return datetime.now(timezone.utc) - checked_at.astimezone(timezone.utc) >= timedelta(hours=6)
+
+    def _mark_update_checked(self):
+        self._save_updates_config({"last_check_utc": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+
+    def _check_for_updates(self, manual: bool = False):
+        if self.update_worker and self.update_worker.isRunning():
+            if manual:
+                self._set_status("Already checking for updates...")
+            return
+        if not manual and not self._should_auto_check_for_updates():
+            return
+
+        if manual:
+            self._set_status(f"Checking GitHub Releases for updates in {self.update_repo}...")
+        self.update_worker = UpdateCheckWorker(APP_VERSION, self.update_repo)
+        self.update_worker.done.connect(lambda update, is_manual=manual: self._on_update_check_done(update, is_manual))
+        self.update_worker.failed.connect(lambda error, is_manual=manual: self._on_update_check_failed(error, is_manual))
+        self.update_worker.finished.connect(lambda: setattr(self, "update_worker", None))
+        self.update_worker.start()
+
+    def _on_update_check_done(self, update, manual: bool):
+        self._mark_update_checked()
+        if not update:
+            if manual:
+                QMessageBox.information(self, "Update check", f"Invoice AI v{APP_VERSION} is up to date.")
+            self._set_status(f"Invoice AI v{APP_VERSION} is up to date.")
+            return
+
+        skipped = self._updates_config().get("skipped_version")
+        if not manual and skipped == update.version:
+            self._set_status(f"Invoice AI v{update.version} is available and currently skipped.")
+            return
+        self.update_info = update
+        self._prompt_for_update(update)
+
+    def _on_update_check_failed(self, error: str, manual: bool):
+        self._mark_update_checked()
+        if manual:
+            show_copyable_error(self, "Update check failed", error)
+        else:
+            self._set_status("Could not check for updates. Will try again later.")
+
+    def _prompt_for_update(self, update):
+        message = QMessageBox(self)
+        message.setWindowTitle("Update available")
+        message.setText(f"Invoice AI v{update.version} is available.")
+        asset_text = f"Installer: {update.asset.name}" if update.asset else "No installer matched this platform. Open the release page instead."
+        notes = update.notes.strip()
+        if len(notes) > 900:
+            notes = notes[:900].rstrip() + "\n..."
+        message.setInformativeText(f"{asset_text}\n\n{notes}" if notes else asset_text)
+
+        download_button = message.addButton("Download", QMessageBox.AcceptRole) if update.asset else None
+        release_button = message.addButton("Release page", QMessageBox.ActionRole)
+        skip_button = message.addButton("Skip this version", QMessageBox.DestructiveRole)
+        later_button = message.addButton("Later", QMessageBox.RejectRole)
+        message.setDefaultButton(download_button or release_button)
+        message.exec()
+        clicked = message.clickedButton()
+
+        if clicked == download_button and update.asset:
+            self._download_update(update.asset)
+        elif clicked == release_button:
+            QDesktopServices.openUrl(QUrl(update.release_url))
+        elif clicked == skip_button:
+            self._save_updates_config({"skipped_version": update.version})
+            self._set_status(f"Skipped Invoice AI v{update.version}.")
+        elif clicked == later_button:
+            self._set_status(f"Invoice AI v{update.version} is available.")
+
+    def _download_update(self, asset):
+        if self.update_download_worker and self.update_download_worker.isRunning():
+            self._set_status("Update download is already running...")
+            return
+        self._set_status(f"Downloading update installer: {asset.name}")
+        self.update_download_worker = UpdateDownloadWorker(asset)
+        self.update_download_worker.done.connect(self._on_update_download_done)
+        self.update_download_worker.failed.connect(lambda error: show_copyable_error(self, "Update download failed", error))
+        self.update_download_worker.finished.connect(lambda: setattr(self, "update_download_worker", None))
+        self.update_download_worker.start()
+
+    def _on_update_download_done(self, path: str):
+        self._set_status(f"Downloaded update installer: {path}")
+        if QMessageBox.question(
+            self,
+            "Open installer",
+            "The update installer has downloaded. Open it now?\n\nSave your work first; the installer may ask you to close Invoice AI.",
+        ) == QMessageBox.Yes:
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(path)):
+                show_copyable_error(self, "Open installer failed", f"Could not open installer:\n{path}")
+
     def _overlay_offset_changed(self, *_):
         if not hasattr(self, "preview"):
             return
@@ -1036,27 +1277,216 @@ class InvoiceQtApp(QMainWindow):
         self.run_checks_btn.setEnabled(has_data)
         self.generate_btn.setEnabled(has_data)
         self.save_ubl_btn.setEnabled(has_data)
+        self._refresh_batch_actions()
 
     def _mark_dirty(self, *_):
         if self.extracted:
             self._set_hint("hint_training")
+            if 0 <= self.current_batch_index < len(self.batch_items):
+                self.batch_items[self.current_batch_index]["status"] = "Reviewed"
+                self._refresh_batch_table(keep_selection=True)
 
     def _browse_file(self):
-        path, _ = QFileDialog.getOpenFileName(
+        paths, _ = QFileDialog.getOpenFileNames(
             self,
-            "Select invoice",
+            "Select invoice(s)",
             "",
             "Invoices (*.pdf *.jpg *.jpeg *.png *.bmp *.tiff);;All files (*.*)",
         )
-        if not path:
+        if not paths:
             return
+        self._add_batch_files(paths)
+
+    def _add_batch_files(self, paths: list[str]):
+        existing = {str(Path(item["path"]).resolve()).lower() for item in self.batch_items}
+        first_new_index = -1
+        for path in paths:
+            resolved = str(Path(path).resolve()).lower()
+            if resolved in existing:
+                continue
+            if first_new_index < 0:
+                first_new_index = len(self.batch_items)
+            self.batch_items.append(
+                {
+                    "path": path,
+                    "status": "Queued",
+                    "data": {},
+                    "raw_text": "",
+                    "ubl_xml": "",
+                    "output_path": "",
+                }
+            )
+            existing.add(resolved)
+        self._refresh_batch_table()
+        if first_new_index >= 0:
+            self._open_batch_item(first_new_index)
+
+    def _clear_invoice_state(self):
+        self.extracted = {}
+        self.raw_text = ""
+        self.ubl_xml = ""
+        if hasattr(self, "ubl_text"):
+            self.ubl_text.clear()
+        for widget in self.fields.values():
+            if isinstance(widget, QComboBox):
+                widget.setCurrentText("")
+            elif isinstance(widget, QLineEdit):
+                widget.clear()
+        self.tax_rows = []
+        self.item_rows = []
+        if hasattr(self, "tax_table"):
+            self._refresh_tax_table()
+        if hasattr(self, "items_table"):
+            self._refresh_items_table()
+        if hasattr(self, "checks_table"):
+            self.checks_table.setRowCount(0)
+        self._refresh_actions()
+
+    def _store_current_batch_state(self):
+        if not (0 <= self.current_batch_index < len(self.batch_items)):
+            return
+        item = self.batch_items[self.current_batch_index]
+        if self.extracted:
+            item["data"] = self._collect_all()
+            item["raw_text"] = self.raw_text
+            item["ubl_xml"] = self.ubl_xml
+            if item.get("status") not in {"Saved", "Failed"}:
+                item["status"] = "Reviewed"
+
+    def _open_batch_item(self, index: int):
+        if not (0 <= index < len(self.batch_items)):
+            return
+        if index != self.current_batch_index:
+            self._store_current_batch_state()
+        self.current_batch_index = index
+        item = self.batch_items[index]
+        path = item["path"]
         self.invoice_path = path
         self.path_edit.setText(path)
-        self.extracted = {}
-        self.ubl_xml = ""
-        self._refresh_actions()
+        self._clear_invoice_state()
+        data = dict(item.get("data") or {})
+        if data:
+            self.raw_text = item.get("raw_text", "")
+            self.extracted = data
+            self.ubl_xml = item.get("ubl_xml", "")
+            self._populate_form()
+            self.ubl_text.setPlainText(self.ubl_xml)
+            self._refresh_actions()
         self._set_hint("hint_file")
         self._load_preview(path)
+        self._refresh_batch_table(keep_selection=True)
+
+    def _batch_selection_changed(self):
+        if self._refreshing_batch_table:
+            return
+        row = self.batch_table.currentRow()
+        if 0 <= row < len(self.batch_items) and row != self.current_batch_index:
+            self._open_batch_item(row)
+
+    def _refresh_batch_table(self, keep_selection: bool = False):
+        if not hasattr(self, "batch_table"):
+            return
+        selected = self.current_batch_index if keep_selection else self.batch_table.currentRow()
+        self._refreshing_batch_table = True
+        self.batch_table.setRowCount(len(self.batch_items))
+        for row, item in enumerate(self.batch_items):
+            data = item.get("data") or {}
+            output_name = build_output_filename(data, self.output_blocks, item.get("path", ""))
+            values = [row + 1, Path(item.get("path", "")).name, item.get("status", "Queued"), output_name]
+            for col, value in enumerate(values):
+                self.batch_table.setItem(row, col, QTableWidgetItem(str(value)))
+        if 0 <= selected < len(self.batch_items):
+            self.batch_table.setCurrentCell(selected, 0)
+        self._refreshing_batch_table = False
+        self._refresh_batch_actions()
+
+    def _refresh_batch_actions(self):
+        count = len(self.batch_items)
+        current = self.current_batch_index
+        for name in ("batch_prev_btn", "batch_next_btn", "batch_save_next_btn"):
+            if not hasattr(self, name):
+                return
+        self.batch_prev_btn.setEnabled(current > 0)
+        self.batch_next_btn.setEnabled(0 <= current < count - 1)
+        self.batch_save_next_btn.setEnabled(bool(self.extracted) and count > 0)
+
+    def _previous_batch_item(self):
+        if self.current_batch_index > 0:
+            self._open_batch_item(self.current_batch_index - 1)
+
+    def _next_batch_item(self):
+        if 0 <= self.current_batch_index < len(self.batch_items) - 1:
+            self._open_batch_item(self.current_batch_index + 1)
+
+    def _remove_current_batch_item(self):
+        row = self.batch_table.currentRow() if hasattr(self, "batch_table") else self.current_batch_index
+        if not (0 <= row < len(self.batch_items)):
+            return
+        self.batch_items.pop(row)
+        if not self.batch_items:
+            self.current_batch_index = -1
+            self.invoice_path = ""
+            self.path_edit.clear()
+            self._clear_invoice_state()
+            self._refresh_batch_table()
+            return
+        self.current_batch_index = min(row, len(self.batch_items) - 1)
+        self._open_batch_item(self.current_batch_index)
+
+    def _output_blocks_changed(self, *_):
+        if not hasattr(self, "output_block_checks"):
+            return
+        blocks = [key for key, _label in OUTPUT_NAME_BLOCKS if self.output_block_checks[key].isChecked()]
+        self.output_blocks = blocks or list(DEFAULT_OUTPUT_BLOCKS)
+        save_config({"output_blocks": self.output_blocks})
+        self._refresh_batch_table(keep_selection=True)
+
+    def _output_dir_changed(self):
+        if not hasattr(self, "output_dir_edit"):
+            return
+        self.output_dir = self.output_dir_edit.text().strip()
+        save_config({"output_dir": self.output_dir})
+
+    def _choose_output_dir(self):
+        folder = QFileDialog.getExistingDirectory(self, "Select output folder", self.output_dir or "")
+        if not folder:
+            return
+        self.output_dir = folder
+        self.output_dir_edit.setText(folder)
+        save_config({"output_dir": folder})
+
+    def _current_output_filename(self) -> str:
+        data = self._collect_all() if self.extracted else {}
+        return build_output_filename(data, self.output_blocks, self.invoice_path)
+
+    def _save_current_ubl_to_output_dir(self, advance: bool = False):
+        if not self.ubl_xml:
+            self._generate_ubl()
+            if not self.ubl_xml:
+                return
+        self._output_dir_changed()
+        folder = self.output_dir
+        if not folder:
+            folder = str(Path(self.invoice_path).parent) if self.invoice_path else ""
+        if not folder:
+            self._choose_output_dir()
+            folder = self.output_dir
+        if not folder:
+            return
+        target = Path(folder) / self._current_output_filename()
+        if target.exists():
+            if QMessageBox.question(self, "Overwrite UBL", f"Overwrite existing file?\n\n{target}") != QMessageBox.Yes:
+                return
+        target.write_text(self.ubl_xml, encoding="utf-8")
+        self._set_status(f"UBL saved to {target}")
+        if 0 <= self.current_batch_index < len(self.batch_items):
+            self.batch_items[self.current_batch_index]["status"] = "Saved"
+            self.batch_items[self.current_batch_index]["output_path"] = str(target)
+            self.batch_items[self.current_batch_index]["data"] = self._collect_all()
+            self.batch_items[self.current_batch_index]["ubl_xml"] = self.ubl_xml
+            self._refresh_batch_table(keep_selection=True)
+        if advance and 0 <= self.current_batch_index < len(self.batch_items) - 1:
+            self._open_batch_item(self.current_batch_index + 1)
 
     def _load_preview(self, path: str):
         try:
@@ -1160,11 +1590,20 @@ class InvoiceQtApp(QMainWindow):
         self._set_hint("hint_details")
         self._refresh_actions()
         self._refresh_training_count()
+        if 0 <= self.current_batch_index < len(self.batch_items):
+            self.batch_items[self.current_batch_index]["status"] = "Extracted"
+            self.batch_items[self.current_batch_index]["data"] = dict(self.extracted)
+            self.batch_items[self.current_batch_index]["raw_text"] = self.raw_text
+            self.batch_items[self.current_batch_index]["ubl_xml"] = ""
+            self._refresh_batch_table(keep_selection=True)
 
     def _extraction_failed(self, message: str):
         self.extract_btn.setEnabled(True)
         self.extract_btn.setText(self.s("extract"))
         self._set_status(self.s("status_error", message))
+        if 0 <= self.current_batch_index < len(self.batch_items):
+            self.batch_items[self.current_batch_index]["status"] = "Failed"
+            self._refresh_batch_table(keep_selection=True)
         show_copyable_error(self, "Extraction failed", message)
 
     def _populate_form(self):
@@ -1367,17 +1806,29 @@ class InvoiceQtApp(QMainWindow):
         self.tabs.setCurrentIndex(4)
         self._set_status(self.s("ubl_gen_ok"))
         self._set_hint("hint_done")
+        if 0 <= self.current_batch_index < len(self.batch_items):
+            self.batch_items[self.current_batch_index]["status"] = "Generated"
+            self.batch_items[self.current_batch_index]["data"] = data
+            self.batch_items[self.current_batch_index]["ubl_xml"] = self.ubl_xml
+            self._refresh_batch_table(keep_selection=True)
 
     def _save_ubl_as(self):
         if not self.ubl_xml:
             self._generate_ubl()
             if not self.ubl_xml:
                 return
-        stem = Path(self.invoice_path).stem if self.invoice_path else "invoice"
-        path, _ = QFileDialog.getSaveFileName(self, "Save UBL XML", f"{stem}_ubl.xml", "XML files (*.xml)")
+        default_name = self._current_output_filename()
+        default_path = str(Path(self.output_dir) / default_name) if self.output_dir else default_name
+        path, _ = QFileDialog.getSaveFileName(self, "Save UBL XML", default_path, "XML files (*.xml)")
         if path:
             Path(path).write_text(self.ubl_xml, encoding="utf-8")
             self._set_status(f"UBL saved to {path}")
+            if 0 <= self.current_batch_index < len(self.batch_items):
+                self.batch_items[self.current_batch_index]["status"] = "Saved"
+                self.batch_items[self.current_batch_index]["output_path"] = path
+                self.batch_items[self.current_batch_index]["data"] = self._collect_all()
+                self.batch_items[self.current_batch_index]["ubl_xml"] = self.ubl_xml
+                self._refresh_batch_table(keep_selection=True)
 
     def _save_training(self):
         if not self.extracted:
@@ -1538,7 +1989,8 @@ class InvoiceQtApp(QMainWindow):
             2: "hint_items",
             3: "hint_checks",
             4: "hint_ubl",
-            5: "hint_training",
+            5: "hint_batch",
+            6: "hint_training",
         }
         self._set_hint(hints.get(index, "hint_details"))
 

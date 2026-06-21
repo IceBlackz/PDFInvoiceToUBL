@@ -13,6 +13,7 @@ No GPU, no cloud, no retraining ever needed.
 """
 
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -308,6 +309,14 @@ MODEL_RECOMMENDATIONS = [
 MODEL_EXCLUDE_PATTERNS = ("embed", "embedding", "vl", "vision", "coder")
 
 LLM_PROVIDER_PRESETS = {
+    "openai": {
+        "label": "OpenAI API",
+        "base_url": "https://api.openai.com/v1",
+        "api_kind": "openai_responses",
+        "api_key": "",
+        "api_key_env": "OPENAI_API_KEY",
+        "default_model": "gpt-5.4-mini",
+    },
     "ollama": {
         "label": "Ollama",
         "base_url": "http://localhost:11434",
@@ -696,7 +705,7 @@ def _normalise_base_url(base_url: str, api_kind: str) -> str:
     base = (base_url or "").strip().rstrip("/")
     if not base:
         base = LLM_PROVIDER_PRESETS[DEFAULT_LLM_PROVIDER]["base_url"]
-    if api_kind == "openai_compat" and not base.endswith("/v1"):
+    if api_kind in {"openai_compat", "openai_responses"} and not base.endswith("/v1"):
         base += "/v1"
     return base
 
@@ -707,13 +716,20 @@ def normalise_llm_config(config: dict | None = None, model: str | None = None) -
     provider = raw.get("provider") or raw.get("provider_id") or DEFAULT_LLM_PROVIDER
     preset = LLM_PROVIDER_PRESETS.get(provider, LLM_PROVIDER_PRESETS[DEFAULT_LLM_PROVIDER])
     api_kind = raw.get("api_kind") or preset["api_kind"]
+    api_key = raw.get("api_key")
+    if api_key is None and preset.get("api_key_env"):
+        api_key = os.environ.get(preset["api_key_env"], "")
+    if api_key is None:
+        api_key = preset.get("api_key", "")
+    default_model = preset.get("default_model") or DEFAULT_MODEL
     out = {
         "provider": provider,
         "label": raw.get("label") or preset["label"],
         "api_kind": api_kind,
         "base_url": _normalise_base_url(raw.get("base_url") or preset["base_url"], api_kind),
-        "api_key": raw.get("api_key", preset.get("api_key", "")),
-        "model": (model or raw.get("model") or DEFAULT_MODEL).strip() or DEFAULT_MODEL,
+        "api_key": api_key,
+        "api_key_env": preset.get("api_key_env", ""),
+        "model": (model or raw.get("model") or default_model).strip() or default_model,
     }
     return out
 
@@ -747,6 +763,12 @@ def list_llm_models(config: dict | None = None) -> list[str]:
     if llm["api_kind"] == "ollama":
         payload = _request_json(urljoin(llm["base_url"] + "/", "api/tags"), timeout=5)
         return [model["name"] for model in payload.get("models", []) if model.get("name")]
+
+    if llm["api_kind"] == "openai_responses" and not llm["api_key"]:
+        raise RuntimeError(
+            f"{llm['label']} needs an API key. Enter one in the API key field or set "
+            f"{llm.get('api_key_env') or 'OPENAI_API_KEY'}."
+        )
 
     payload = _request_json(urljoin(llm["base_url"] + "/", "models"), api_key=llm["api_key"], timeout=5)
     models = payload.get("data") or payload.get("models") or []
@@ -827,6 +849,44 @@ def _run_openai_compatible(prompt: str, llm: dict) -> str:
     return message.get("content") or choice.get("text") or ""
 
 
+def _extract_openai_response_text(result: dict) -> str:
+    text = result.get("output_text")
+    if isinstance(text, str) and text.strip():
+        return text.strip()
+
+    parts = []
+    for item in result.get("output") or []:
+        for content in item.get("content") or []:
+            if isinstance(content, dict):
+                value = content.get("text") or content.get("output_text")
+                if isinstance(value, str) and value:
+                    parts.append(value)
+    return "\n".join(parts).strip()
+
+
+def _run_openai_responses(prompt: str, llm: dict) -> str:
+    if not llm.get("api_key"):
+        raise RuntimeError(
+            f"{llm['label']} needs an API key. Enter one in the API key field or set "
+            f"{llm.get('api_key_env') or 'OPENAI_API_KEY'}."
+        )
+    print(f"  Sending to {llm['label']} ({llm['model']}) at {llm['base_url']}...")
+    result = _request_json(
+        urljoin(llm["base_url"] + "/", "responses"),
+        {
+            "model": llm["model"],
+            "input": prompt,
+            "max_output_tokens": 2048,
+        },
+        api_key=llm["api_key"],
+        timeout=300,
+    )
+    response = _extract_openai_response_text(result)
+    if not response:
+        raise RuntimeError(f"{llm['label']} returned no text content.")
+    return response
+
+
 def run_llm(prompt: str, model_path: str | dict, llm_config: dict | None = None) -> str:
     """Run the LLM through Ollama or an OpenAI-compatible server."""
     if isinstance(model_path, dict):
@@ -837,6 +897,8 @@ def run_llm(prompt: str, model_path: str | dict, llm_config: dict | None = None)
     try:
         if llm["api_kind"] == "ollama":
             return _run_ollama(prompt, llm)
+        if llm["api_kind"] == "openai_responses":
+            return _run_openai_responses(prompt, llm)
         return _run_openai_compatible(prompt, llm)
     except Exception as e:
         if llm["api_kind"] == "ollama":
@@ -844,6 +906,11 @@ def run_llm(prompt: str, model_path: str | dict, llm_config: dict | None = None)
                 "Make sure Ollama is running. If it is running, try a text model such as "
                 "qwen2.5:7b, qwen3:8b, or ministral-3:3b. Vision, embedding, and coder "
                 "models are not recommended for this text-only invoice prompt."
+            )
+        elif llm["api_kind"] == "openai_responses":
+            hint = (
+                "Make sure the API key is valid and the selected model is available to your OpenAI project. "
+                "The hosted OpenAI provider uses the Responses API."
             )
         else:
             hint = (

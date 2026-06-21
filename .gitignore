@@ -36,6 +36,8 @@ models/
 dist/
 build/
 *.spec
+!packaging/*.spec
+release/
 
 # Editor and OS noise
 .vscode/

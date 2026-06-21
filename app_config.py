@@ -11,7 +11,7 @@ from extractor import DEFAULT_MODEL
 
 APP_DIR = Path(__file__).parent
 CONFIG_FILE = APP_DIR / ".invoice_ai_config.json"
-APP_VERSION = "0.9.0"
+APP_VERSION = "0.10.0"
 RELEASE_NOTES_FILE = APP_DIR / "RELEASE_NOTES.md"
 
 
@@ -236,6 +236,7 @@ BASE_STRINGS = {
     "hint_items": "Check line descriptions, quantities, prices, discounts, and VAT rates.",
     "hint_checks": "Resolve errors before generating UBL. Warnings are useful review prompts.",
     "hint_ubl": "Generate and save the UBL XML after the invoice data looks correct.",
+    "hint_batch": "Select a row to review an invoice, then generate/save its UBL and move to the next one.",
     "hint_training": "Save reviewed examples after correcting or confirming an invoice. Correct first-try examples are useful too.",
     "hint_done": "UBL generated. Save it, and save the reviewed example if it should teach future extractions.",
     "status_start": "Ready.",
@@ -319,6 +320,7 @@ STRINGS = {
         "hint_start": "Begin met een PDF kiezen, controleer server/model en start daarna extractie.",
         "hint_file": "PDF-preview geladen. Sleep tekstvakken naar velden als dat nodig is, of start extractie wanneer server en model goed staan.",
         "hint_details": "Controleer factuur, leverancier, klant, referenties en totalen. Verplichte velden hebben *.",
+        "hint_batch": "Selecteer een rij om een factuur te controleren, genereer/sla de UBL op en ga door naar de volgende.",
         "hint_training": "Sla gecontroleerde voorbeelden op na corrigeren of bevestigen. Ook direct correcte voorbeelden helpen.",
         "status_start": "Klaar.",
         "browse": "Bladeren",

@@ -1,217 +1,103 @@
-# Invoice AI — Deployment & Installer Guide
+# Invoice AI UBL - Installer And Update Guide
 
-## Option A · Simple ZIP (for IT-savvy users, 30 min)
+This project ships installable builds through GitHub Releases:
 
-### What you need to bundle
-```
-invoice_ai/
-├── gui.py
-├── extractor.py
-├── ubl_builder.py
-├── correct.py
-├── requirements.txt
-└── install.bat          ← create this (see below)
-```
+- Windows: `InvoiceAI-<version>-windows-x64-setup.exe`
+- Debian/Ubuntu: `invoice-ai-ubl_<version>_amd64.deb`
 
-### requirements.txt
-```
-pdfplumber>=0.10
-pypdfium2>=4
-rapidocr-onnxruntime>=1.3
-cffi>=2
-Pillow>=10
-PySide6>=6.7
-```
+The built-in updater checks the latest GitHub Release for `IceBlackz/PDFInvoiceToUBL`, compares it with `APP_VERSION`, and offers the matching installer for the user's platform. It never forces an update while the user is working.
 
-The repository now includes `requirements.txt` and `pyproject.toml`. Use Python
-3.12; RapidOCR currently supports Python `<3.13`.
+## Version Checklist
 
-### install.bat
-```bat
-@echo off
-echo === Invoice AI Installer ===
+Before creating a release:
 
-:: 1. Check Python 3.12
-py -3.12 --version 2>nul || (
-    echo Python 3.12 not found. Download from https://python.org/downloads
-    pause & exit /b 1
-)
+1. Update `APP_VERSION` in `app_config.py`.
+2. Update `version` in `pyproject.toml`.
+3. Add an entry to `RELEASE_NOTES.md`.
+4. Commit the changes.
+5. Tag and push the release:
 
-:: 2. Create venv and install Python deps
-py -3.12 -m venv .venv
-call .venv\Scripts\activate
-pip install -r requirements.txt
-
-:: 3. Install Ollama (silent)
-echo Downloading Ollama...
-powershell -Command "Invoke-WebRequest -Uri 'https://ollama.com/download/OllamaSetup.exe' -OutFile OllamaSetup.exe"
-OllamaSetup.exe /S
-del OllamaSetup.exe
-
-:: 4. Wait for Ollama service to start
-echo Waiting for Ollama to start...
-timeout /t 8 /nobreak >nul
-
-:: 5. Pull the model
-echo Downloading ministral-3:3b model (please wait)...
-ollama pull ministral-3:3b
-
-echo.
-echo === Done! Run: start.bat ===
-pause
-```
-
-### start.bat
-```bat
-@echo off
-call .venv\Scripts\activate
-start "" ollama serve
-timeout /t 3 /nobreak >nul
-python gui_qt.py
-```
-
----
-
-## Option B · PyInstaller single-exe (recommended, ~1 hour)
-
-PyInstaller bundles Python + all packages into one `.exe`. Users just double-click.
-
-### Step 1 — Install PyInstaller
 ```powershell
-pip install pyinstaller
+git tag v0.10.0
+git push origin v0.10.0
 ```
 
-### Step 2 — Create invoice_ai.spec
-```python
-# invoice_ai.spec
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+The `Build Installers` workflow builds both installers and publishes them to the tagged GitHub Release.
 
-datas = []
-datas += collect_data_files('rapidocr_onnxruntime')
-datas += collect_data_files('onnxruntime')
-datas += collect_data_files('pdfplumber')
-datas += [('extractor.py','.'), ('ubl_builder.py','.'), ('correct.py','.')]
+## Windows Installer
 
-a = Analysis(
-    ['gui_qt.py'],
-    pathex=['.'],
-    binaries=[],
-    datas=datas,
-    hiddenimports=[
-        'rapidocr_onnxruntime',
-        'pdfminer', 'pdfminer.high_level',
-    ] + collect_submodules('onnxruntime'),
-    noarchive=False,
-)
+Requirements:
 
-pyz = PYZ(a.pure)
-exe = EXE(pyz, a.scripts, a.binaries, a.zipfiles, a.datas,
-    name='InvoiceAI',
-    debug=False,
-    console=False,           # no black terminal window
-    icon='icon.ico',         # optional — add your own .ico
-    uac_admin=False,
-)
-```
+- Windows 10/11 x64
+- Python 3.12
+- Inno Setup 6
 
-### Step 3 — Build
+Build locally from PowerShell:
+
 ```powershell
-pyinstaller invoice_ai.spec --clean
-```
-Output: `dist\InvoiceAI.exe` (~150 MB)
-
-### Step 4 — Bundle with Ollama using Inno Setup (free)
-
-Download **Inno Setup 6** from https://jrsoftware.org/isinfo.php
-
-Create `installer.iss`:
-```pascal
-[Setup]
-AppName=Invoice AI
-AppVersion=0.7
-DefaultDirName={autopf}\InvoiceAI
-DefaultGroupName=Invoice AI
-OutputBaseFilename=InvoiceAI_Setup
-Compression=lzma2/ultra64
-SolidCompression=yes
-
-[Files]
-; The bundled app
-Source: "dist\InvoiceAI.exe"; DestDir: "{app}"
-
-; Pre-downloaded Ollama installer (download separately and place next to .iss)
-Source: "OllamaSetup.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
-
-[Icons]
-Name: "{group}\Invoice AI"; Filename: "{app}\InvoiceAI.exe"
-Name: "{commondesktop}\Invoice AI"; Filename: "{app}\InvoiceAI.exe"
-
-[Run]
-; Install Ollama silently
-Filename: "{tmp}\OllamaSetup.exe"; Parameters: "/S"; \
-  StatusMsg: "Installing Ollama (AI engine)..."; Flags: waituntilterminated
-
-; Pull the model after Ollama is installed
-Filename: "ollama"; Parameters: "pull ministral-3:3b"; \
-  StatusMsg: "Downloading AI model (2.3 GB, once only)..."; \
-  Flags: waituntilterminated runhidden
-
-[Code]
-// Check if Ollama is already installed to skip re-download
-function OllamaInstalled: Boolean;
-begin
-  Result := FileExists(ExpandConstant('{pf}\Ollama\ollama.exe'));
-end;
+.\packaging\windows\build_windows.ps1
 ```
 
-Build: open `installer.iss` in Inno Setup → Compile.  
-Result: `Output\InvoiceAI_Setup.exe` — single file, runs on any Windows 10/11 PC.
+Output:
 
----
+```text
+release\InvoiceAI-0.10.0-windows-x64-setup.exe
+```
 
-## Option C · Portable USB stick
+The setup installs `InvoiceAI.exe`, release notes, license text, Start Menu shortcut, and an optional desktop shortcut.
 
-1. Run Option B to get `InvoiceAI.exe`
-2. Install Ollama normally on *your* machine, pull the model
-3. Copy these to a USB stick:
-   ```
-   InvoiceAI.exe
-   ollama.exe               (from C:\Users\<you>\AppData\Local\Programs\Ollama)
-   models\                  (from C:\Users\<you>\.ollama\models)
-   start_portable.bat
-   ```
-4. `start_portable.bat`:
-   ```bat
-   @echo off
-   set OLLAMA_MODELS=%~dp0models
-   start "" "%~dp0ollama.exe" serve
-   timeout /t 4 /nobreak >nul
-   "%~dp0InvoiceAI.exe"
-   ```
-This runs entirely offline, no installation needed on the target PC.
+## Debian/Ubuntu Package
 
----
+Requirements:
 
-## Model size reference
+- Python 3.12
+- `dpkg-deb`
+- Runtime desktop libraries listed in `packaging/linux/build_deb.sh`
 
-| Model | Size | Speed (RX 9070 XT) | Quality |
-|---|---|---|---|
-| `ministral-3b` | 2.3 GB | ~5s | ★★★★☆ |
-| `qwen2.5:7b` | 4.7 GB | ~12s | ★★★★★ |
-| `mistral:7b` | 4.1 GB | ~10s | ★★★★☆ |
+Build locally from Linux:
 
----
+```bash
+PYTHON=python3.12 bash packaging/linux/build_deb.sh
+```
 
-## Troubleshooting
+Output:
 
-**"Ollama not found"** — make sure Ollama is running: `ollama serve` in a terminal.
+```text
+release/invoice-ai-ubl_0.10.0_amd64.deb
+```
 
-**"No module named X"** — run `pip install -r requirements.txt` inside the `.venv`.
+Install:
 
-**GPU not used** — check Task Manager → GPU tab during extraction. If 0%, run:
+```bash
+sudo apt install ./release/invoice-ai-ubl_0.10.0_amd64.deb
+```
+
+Run:
+
+```bash
+invoice-ai-ubl
+```
+
+## Updater Behavior
+
+The updater is implemented in `updater.py` and integrated into the Qt app:
+
+- Checks automatically on startup and then every 6 hours.
+- Uses GitHub's latest Release API.
+- Selects `.exe` on Windows and `.deb` on Linux.
+- Shows a prompt before downloading.
+- Opens the downloaded installer only after another confirmation.
+- Lets the user skip the current version.
+- Stores updater state in `.invoice_ai_config.json`.
+
+If no matching asset exists, the app opens the GitHub Release page instead.
+
+## Notes About Ollama
+
+The installers package Invoice AI itself. Ollama and model downloads are still external because model files are large and users may prefer Ollama, LM Studio, vLLM, llama.cpp, LocalAI, or another OpenAI-compatible server.
+
+For first-time local use:
+
 ```powershell
-ollama stop; ollama serve
+ollama pull qwen3.5:0.8b
 ```
-Ollama auto-detects AMD/Nvidia GPU on startup.
-
-**Model too slow** — switch to `qwen2.5:0.5b` in the model dropdown for fast testing.

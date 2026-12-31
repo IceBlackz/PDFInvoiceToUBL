@@ -77,6 +77,8 @@ from ai_settings_dialog import (
 )
 from batch_store import load_batch_queue, queue_has_missing_files, save_batch_queue
 from llm_providers import is_cloud_provider, sends_data_off_network
+from my_company import FIELDS as COMPANY_FIELDS, apply_my_company, load_my_company
+from my_company_dialog import MyCompanyDialog
 from llm_settings import load_llm_settings, migrate_plaintext_key, save_llm_settings
 from output_naming import DEFAULT_OUTPUT_BLOCKS, OUTPUT_NAME_BLOCKS, build_output_filename
 
@@ -572,7 +574,7 @@ class ExtractWorker(QThread):
             self.status.emit(
                 f"Running {self.llm_config['label']} / {self.llm_config['model']} with {n} reviewed example(s)..."
             )
-            self.done.emit(self.path, extract_invoice(self.path, self.llm_config))
+            self.done.emit(self.path, extract_invoice(self.path, self.llm_config, load_my_company()))
         except Exception as exc:
             self.failed.emit(self.path, f"{exc}\n\n--- Technical details ---\n{traceback.format_exc()}")
 
@@ -753,6 +755,26 @@ class InvoiceQtApp(QMainWindow):
         dialog.exec()
         dialog.deleteLater()
         self._apply_llm_config(load_llm_settings())
+
+    def _open_my_company(self):
+        company = load_my_company()
+        if not company and self.extracted:
+            # Start from the buyer on the current invoice, for the user to check.
+            data = self._collect_all()
+            company = {key: data.get(f"buyer_{key}") for key in COMPANY_FIELDS}
+        dialog = MyCompanyDialog(self, self.s, company)
+        saved = dialog.exec()
+        dialog.deleteLater()
+        if saved and self.extracted and self.raw_text:
+            from evidence import supplier_vat_from_footer
+
+            data = self._collect_all()
+            before = dict(data)
+            apply_my_company(data, self.raw_text, load_my_company(), supplier_vat_from_footer(self.raw_text))
+            if data != before:
+                self.extracted = data
+                self._populate_form()
+                self._mark_dirty()
 
     def _apply_llm_config(self, llm: dict):
         self.llm_config = llm
@@ -1110,6 +1132,10 @@ class InvoiceQtApp(QMainWindow):
             layout.addWidget(button)
         layout.addStretch(1)
         layout.addWidget(QLabel(self.s("footer")))
+        company = make_button(self.s("company_title"))
+        company.setToolTip(self.s("company_info"))
+        company.clicked.connect(self._open_my_company)
+        layout.addWidget(company)
         return bar
 
     def _set_status(self, text: str):
@@ -1846,7 +1872,7 @@ class InvoiceQtApp(QMainWindow):
         from evidence import check_against_text
 
         data = self._collect_all()
-        issues = validate_for_export(data) + check_against_text(data, self.raw_text)
+        issues = validate_for_export(data) + check_against_text(data, self.raw_text, load_my_company())
         self.checks_table.setRowCount(len(issues))
         colors = {"error": "#fb7185", "warn": "#facc15", "ok": "#34d399"}
         for row, issue in enumerate(issues):

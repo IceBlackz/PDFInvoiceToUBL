@@ -73,10 +73,13 @@ def _fix_parties(data: dict, text: str) -> None:
                 city = found.group(1) if found else ""
             data[f"{prefix}_city"] = city or None
 
-    if _blank(data.get("supplier_kvk")) and _blank(data.get("buyer_kvk")):
-        numbers = set(re.findall(r"(?:kvk|k\.v\.k\.|kamer van koophandel)[^\d\n]{0,30}(\d{8})(?!\d)", text, re.I))
+    if _blank(data.get("supplier_kvk")):
+        # Dutch suppliers must print their own number, so the only one on the invoice is theirs.
+        numbers = set(re.findall(r"(?:kvk|k\.v\.k\.|kamer van koophandel|handelsreg)[^\d\n]{0,30}(\d{8})(?!\d)", text, re.I))
         if len(numbers) == 1:
             data["supplier_kvk"] = numbers.pop()
+            if str(data.get("buyer_kvk") or "").strip() == data["supplier_kvk"]:
+                data["buyer_kvk"] = None
 
 
 def _fix_totals(data: dict, printed: set[Decimal]) -> None:
@@ -95,6 +98,8 @@ def _fix_totals(data: dict, printed: set[Decimal]) -> None:
             tax_lines[0]["base"] = data["total_excl_vat"]
 
     _fix_vat_from_print(data, printed)
+    _fix_excl_from_print(data, printed)
+    _fix_vat_rows(data, printed)
     _fix_single_vat_row(data, printed)
 
     # A payment discount is often printed excluding its own VAT.
@@ -104,9 +109,76 @@ def _fix_totals(data: dict, printed: set[Decimal]) -> None:
         data["payment_discount"] = str(difference)
 
 
+def _fix_total_read_as_excl(data: dict, printed: set[Decimal]) -> None:
+    """The total including VAT was read as the total excluding VAT, and VAT was added again."""
+    excl, vat, incl = (abs(parse_decimal(data.get(key))) for key in ("total_excl_vat", "total_vat", "total_incl_vat"))
+    lines = abs(sum((parse_decimal(item.get("net_amount")) for item in data.get("line_items") or []), Decimal("0")))
+    if vat and lines + vat == excl and {lines, vat, excl} <= printed and incl not in printed:
+        data["total_excl_vat"], data["total_incl_vat"] = str(lines), str(excl)
+        if _close(abs(parse_decimal(data.get("payable_amount"))), incl):
+            data["payable_amount"] = str(excl)
+
+
+def _drop_summary_lines(data: dict) -> None:
+    """Remove a summary, such as totals per product group, that was listed after the real lines.
+
+    Proof: these lines have no quantity or price, and together they are the invoice total again.
+    """
+    items = [item for item in data.get("line_items") or [] if isinstance(item, dict)]
+    summary = [item for item in items if not parse_decimal(item.get("quantity")) and not parse_decimal(item.get("unit_price"))]
+    excl = abs(parse_decimal(data.get("total_excl_vat")))
+    total = sum((parse_decimal(item.get("net_amount")) for item in summary), Decimal("0"))
+    if excl and len(summary) < len(items) and _close(abs(total), excl):
+        data["line_items"] = [item for item in items if item not in summary]
+
+
+def _vat_is_on_another_row(data: dict, row: dict) -> bool:
+    """True when another row carries the VAT, so this one is only for free items."""
+    return any(other is not row and parse_decimal(other.get("amount")) for other in data.get("tax_lines") or [])
+
+
+def _fix_excl_from_print(data: dict, printed: set[Decimal]) -> None:
+    """Totals contradict each other: use the only printed pair that adds up to the printed total."""
+    excl, vat, incl = (abs(parse_decimal(data.get(key))) for key in ("total_excl_vat", "total_vat", "total_incl_vat"))
+    if not vat or incl not in printed or _close(excl + vat, incl):
+        return
+    pairs = [amount for amount in printed if incl * Decimal("0.05") < amount <= incl * Decimal("0.2") and incl - amount in printed]
+    if len(pairs) == 1:
+        data["total_excl_vat"], data["total_vat"] = str(incl - pairs[0]), str(pairs[0])
+
+
+def _fix_vat_rows(data: dict, printed: set[Decimal]) -> None:
+    """Rows that do not add up to the total VAT: a printed base and amount that belong together win."""
+    rows = [row for row in data.get("tax_lines") or [] if parse_decimal(row.get("amount"))]
+    vat, excl = abs(parse_decimal(data.get("total_vat"))), abs(parse_decimal(data.get("total_excl_vat")))
+    if len(rows) < 2 or not vat or _close(sum(abs(parse_decimal(row.get("amount"))) for row in rows), vat):
+        return
+    fixed = []
+    for row in rows:
+        rate = abs(parse_decimal(row.get("rate"))) / 100
+        found = [
+            (base, amount) for base in printed for amount in printed
+            if rate and base < excl and amount > 1 and _close(base * rate, amount, CENT)
+        ]
+        fixed.append(found)
+    # Choose the combination that gives both printed totals.
+    matches = [
+        (first, second) for first in fixed[0] for second in fixed[1]
+        if _close(first[0] + second[0], excl) and _close(first[1] + second[1], vat)
+    ] if len(rows) == 2 else []
+    if len(matches) == 1:
+        for row, (base, amount) in zip(rows, matches[0]):
+            row["base"], row["amount"] = str(base), str(amount)
+
+
 def _fix_single_vat_row(data: dict, printed: set[Decimal]) -> None:
     """With one VAT rate, the row must equal the totals. Use those if they are printed and agree."""
-    tax_lines = data.get("tax_lines") or []
+    tax_lines = []
+    for row in data.get("tax_lines") or []:
+        if not parse_decimal(row.get("amount")) and abs(parse_decimal(row.get("base"))) < 1 and _vat_is_on_another_row(data, row):
+            row["base"] = "0.00"  # A row for free items, such as 100 syringes of 0.01.
+        else:
+            tax_lines.append(row)
     excl, vat, incl = (abs(parse_decimal(data.get(key))) for key in ("total_excl_vat", "total_vat", "total_incl_vat"))
     if len(tax_lines) != 1 or not vat or not {excl, vat, incl} <= printed or excl + vat != incl:
         return
@@ -203,6 +275,8 @@ def _fix_lines(data: dict, printed: set[Decimal]) -> None:
 def reconcile(data: dict, text: str) -> dict:
     """Correct the extracted data in place, where the invoice proves the correction."""
     printed = printed_amounts(text)
+    _fix_total_read_as_excl(data, printed)
+    _drop_summary_lines(data)
     _fix_document(data, text)
     _fix_parties(data, text)
     _fix_totals(data, printed)

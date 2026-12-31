@@ -356,6 +356,20 @@ BASE_STRINGS = {
     "ai_consent_title": "Send invoice to the cloud?",
     "ai_consent": "{0} runs in the cloud. The text of this invoice, and of reviewed examples used as guidance, will be sent to:\n\n{1}\n\nContinue? You will not be asked again for this provider.",
     "status_done_other": "Extraction complete for {0}.",
+    "company_title": "My company",
+    "company_info": "Your own company, the buyer on invoices from your suppliers. The app fills in missing details on invoices addressed to you, and no longer takes your company for the supplier.",
+    "company_endpoint_hint": "Leave empty to use the KvK or VAT number",
+    "company_problems": "Check these details:\n\n{0}\n\nSave anyway?",
+    "company_fields": {
+        "name": "Company name:",
+        "vat": "VAT number:",
+        "kvk": "KvK number:",
+        "endpoint": "Peppol ID:",
+        "address": "Address:",
+        "postcode": "Postcode:",
+        "city": "City:",
+        "country": "Country:",
+    },
 }
 
 STRINGS = {
@@ -520,5 +534,19 @@ STRINGS = {
         "ai_consent_title": "Factuur naar de cloud sturen?",
         "ai_consent": "{0} draait in de cloud. De tekst van deze factuur, en van gecontroleerde voorbeelden die als leidraad dienen, wordt verstuurd naar:\n\n{1}\n\nDoorgaan? Voor deze aanbieder wordt dit niet opnieuw gevraagd.",
         "status_done_other": "Extractie voltooid voor {0}.",
+        "company_title": "Mijn bedrijf",
+        "company_info": "Je eigen bedrijf, de klant op facturen van je leveranciers. De app vult ontbrekende gegevens aan op facturen aan jou, en ziet je bedrijf niet meer aan voor de leverancier.",
+        "company_endpoint_hint": "Leeg laten om het KvK- of BTW-nummer te gebruiken",
+        "company_problems": "Controleer deze gegevens:\n\n{0}\n\nToch opslaan?",
+        "company_fields": {
+            "name": "Bedrijfsnaam:",
+            "vat": "BTW-nummer:",
+            "kvk": "KvK-nummer:",
+            "endpoint": "Peppol-ID:",
+            "address": "Adres:",
+            "postcode": "Postcode:",
+            "city": "Plaats:",
+            "country": "Land:",
+        },
     },
 }

@@ -70,6 +70,52 @@ class ReconcileTest(unittest.TestCase):
         self.assertEqual(reconcile({**totals, "tax_lines": [dict(wrong_row)]}, text)["tax_lines"][0]["amount"], "22.50")
         self.assertEqual(reconcile({**totals, "tax_lines": [dict(other_rate)]}, text)["tax_lines"][0], other_rate)
 
+    def test_summary_per_product_group_is_not_a_line(self):
+        summary = [line("90.00", None, None), line("60.00", None, None)]
+        totals = {"total_excl_vat": "150.00", "total_vat": "31.50", "total_incl_vat": "181.50"}
+        data = reconcile({**totals, "line_items": [line("100.00", "100.00"), line("50.00", "50.00"), *summary]}, "")
+        only_summary = reconcile({**totals, "line_items": [dict(item) for item in summary]}, "")
+
+        self.assertEqual([item["net_amount"] for item in data["line_items"]], ["100.00", "50.00"])
+        self.assertEqual(len(only_summary["line_items"]), 2)
+
+    def test_total_including_vat_read_as_excluding(self):
+        data = reconcile({
+            "total_excl_vat": "181.50", "total_vat": "31.50", "total_incl_vat": "213.00", "payable_amount": "213.00",
+            "line_items": [line("150.00")],
+        }, "excl. 150,00 BTW 31,50 incl. 181,50")
+
+        self.assertEqual((data["total_excl_vat"], data["total_incl_vat"], data["payable_amount"]), ("150.00", "181.50", "181.50"))
+
+    def test_vat_row_ignores_rows_of_free_items(self):
+        data = reconcile({
+            "total_excl_vat": "250.00", "total_vat": "22.50", "total_incl_vat": "272.50", "line_items": [line("250.00")],
+            "tax_lines": [{"rate": "9", "base": "223.33", "amount": "20.10"}, {"rate": "21", "base": "0.01", "amount": "0.00"}],
+        }, "250,00 22,50 272,50")
+
+        self.assertEqual([(row["base"], row["amount"]) for row in data["tax_lines"]], [("250.00", "22.50"), ("0.00", "0.00")])
+
+    def test_two_vat_rates_mixed_up_with_the_totals(self):
+        data = reconcile({
+            "total_excl_vat": "360.00", "total_vat": "69.00", "total_incl_vat": "360.00", "line_items": [line("300.00")],
+            "tax_lines": [{"rate": "9", "base": "300.00", "amount": "27.00"}, {"rate": "21", "base": "200.00", "amount": "42.00"}],
+        }, "100,00 9,00 9,00  200,00 21,00 42,00  300,00 51,00 351,00".replace("351,00", "360,00").replace("51,00", "60,00"))
+        # 9.00 + 42.00 is not 60.00, so only the totals can be proven here.
+        self.assertEqual((data["total_excl_vat"], data["total_vat"]), ("300.00", "60.00"))
+        self.assertEqual(data["tax_lines"][0]["base"], "300.00")
+
+        data = reconcile({
+            "total_excl_vat": "351.00", "total_vat": "69.00", "total_incl_vat": "351.00", "line_items": [line("300.00")],
+            "tax_lines": [{"rate": "9", "base": "300.00", "amount": "27.00"}, {"rate": "21", "base": "200.00", "amount": "42.00"}],
+        }, "100,00 9,00 9,00  200,00 21,00 42,00  300,00 51,00 351,00")
+        self.assertEqual((data["total_excl_vat"], data["total_vat"]), ("300.00", "51.00"))
+        self.assertEqual([(row["base"], row["amount"]) for row in data["tax_lines"]], [("100.00", "9.00"), ("200.00", "42.00")])
+
+    def test_only_kvk_number_is_the_suppliers(self):
+        data = reconcile({"buyer_kvk": "12345678"}, "Handelsreg. Utrecht: 12345678")
+
+        self.assertEqual((data["supplier_kvk"], data["buyer_kvk"]), ("12345678", None))
+
     def test_a_missing_line_is_not_hidden(self):
         data = reconcile({
             "total_excl_vat": "150.00", "total_vat": "31.50", "total_incl_vat": "181.50", "line_items": [line("100.00")],

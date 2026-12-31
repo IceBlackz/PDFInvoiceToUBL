@@ -86,6 +86,12 @@ ollama pull qwen3.5:9b
 
 3. In `AI settings`, choose `Ollama` and click `Test and refresh`.
 
+## My Company
+
+Click `My company` at the bottom right and enter your own details. Suppliers often leave out your VAT or KvK number, while Peppol needs one of them.
+
+The app uses these details only when the invoice shows your company name, VAT number, or KvK number. Private orders delivered to your address stay as they are, and so do sales invoices from your own company. A different billing address on the invoice is kept.
+
 ## Basic Usage
 
 1. Click `Browse` and select one or more PDF invoices.

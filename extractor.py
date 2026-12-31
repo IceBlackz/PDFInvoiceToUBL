@@ -20,8 +20,9 @@ import re
 import tempfile
 
 from app_paths import data_file, save_json
-from evidence import extraction_problems
+from evidence import extraction_problems, supplier_vat_from_footer
 from llm_providers import normalise_llm_config, run_llm, supports_schema
+from my_company import apply_my_company, prompt_hint
 from reconcile import reconcile
 
 
@@ -596,7 +597,7 @@ def _example_output(output, structured: bool):
     return "" if output is None else output
 
 
-def build_prompt(raw_text: str, structured: bool = False) -> str:
+def build_prompt(raw_text: str, structured: bool = False, company: dict | None = None) -> str:
     """
     Build the extraction prompt with any relevant correction examples
     injected as few-shot demonstrations. "structured" is for providers that
@@ -615,6 +616,7 @@ def build_prompt(raw_text: str, structured: bool = False) -> str:
         "Shipping, surcharges and other costs on the invoice are line_items too.\n"
         "The supplier sends the invoice and receives the money: the IBAN, KvK number and payment details are the supplier's.\n"
         "The buyer is the addressee (factuuradres). 'Uw BTW-nummer' or 'Your VAT number' is the buyer's.\n"
+        f"{prompt_hint(raw_text, company or {})}"
         "Text next to each other with wide spaces is in separate columns: do not mix addresses of different columns.\n"
         "If a later page repeats the same lines in more detail, list them only once.\n"
         "The invoice may be in Dutch, German, French, or English.\n"
@@ -734,9 +736,9 @@ def parse_llm_response(response_text: str) -> dict:
 
 # ── Main extraction pipeline ──────────────────────────────────────────────────
 
-def extract_invoice(file_path: str, llm_config: dict | None = None) -> dict:
+def extract_invoice(file_path: str, llm_config: dict | None = None, company: dict | None = None) -> dict:
     """
-    Full pipeline: file → text → LLM → dict
+    Full pipeline: file → text → LLM → dict. "company" is the user's own company, if known.
     Returns the extracted fields as a Python dict.
     """
     llm = normalise_llm_config(llm_config)
@@ -750,12 +752,13 @@ def extract_invoice(file_path: str, llm_config: dict | None = None) -> dict:
 
     print(f"  Extracted {len(raw_text)} characters")
     print("\n[2/3] Building prompt and running LLM...")
-    prompt = build_prompt(raw_text, structured)
+    prompt = build_prompt(raw_text, structured, company)
     schema = INVOICE_JSON_SCHEMA if structured else None
 
     def ask(question: str) -> tuple[dict, list[str]]:
         answer = reconcile(_blank_to_none(parse_llm_response(run_llm(question, llm, schema))), raw_text)
-        return answer, extraction_problems(answer, raw_text)
+        apply_my_company(answer, raw_text, company or {}, supplier_vat_from_footer(raw_text))
+        return answer, extraction_problems(answer, raw_text, company)
 
     result, problems = ask(prompt)
     if problems:

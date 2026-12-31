@@ -1,5 +1,11 @@
 # Release Notes
 
+## Unreleased
+
+### Added
+
+- My company: enter your own details once. On invoices addressed to you, the app fills in the missing VAT and KvK number, corrects the buyer name, and no longer takes your company for the supplier.
+
 ## 0.11.0 - Cloud AI
 
 ### Added

@@ -10,6 +10,7 @@ Living handoff for future AI/code sessions. Update this file incrementally: dele
 - Shared UI/schema/config: `app_config.py`.
 - Current app version: keep `app_config.APP_VERSION`, `pyproject.toml`, and `RELEASE_NOTES.md` in sync.
 - Text extraction, OCR, prompt, JSON parsing, GPU detection: `extractor.py`.
+- The user's own company (the buyer): `my_company.py`, `my_company_dialog.py`. Applied only when the invoice shows its name, VAT or KvK number; an address alone is no proof.
 - Repairs of AI mistakes: `reconcile.py`. Only change a value when the invoice text or a printed total proves it; never hide a missing line. Made-up values and the second look: `evidence.py`.
 - `examples/` holds private real invoices: never commit them, or copy their contents into tests.
 - AI providers, model suggestions and prices, requests: `llm_providers.py`. Update `CLOUD_MODELS` and its check date when providers release models.

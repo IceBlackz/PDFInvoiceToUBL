@@ -7,6 +7,7 @@ from decimal import Decimal
 import re
 
 from amounts import parse_decimal
+from my_company import compact, is_own_vat
 from reconcile import CENT, printed_amounts
 
 
@@ -33,10 +34,6 @@ AMOUNTS = {
 }
 
 
-def _compact(value) -> str:
-    return re.sub(r"[^A-Z0-9]", "", str(value or "").upper())
-
-
 def printed_dates(text: str) -> set[str]:
     """Dates in the text as YYYY-MM-DD, in the usual European and English notations."""
     found = set()
@@ -58,16 +55,19 @@ def printed_dates(text: str) -> set[str]:
     return found
 
 
-def not_on_invoice(data: dict, text: str) -> list[str]:
-    """Key values that are not printed on the invoice."""
+def not_on_invoice(data: dict, text: str, company: dict | None = None) -> list[str]:
+    """Key values that are not printed on the invoice. The user's own numbers need no proof."""
+    company = company or {}
     if not text.strip():
         return []
     problems = []
-    compact = _compact(text)
+    printed_text = compact(text)
     for key, label in NUMBERS.items():
-        value = _compact(data.get(key))
+        value = compact(data.get(key))
+        if key == "buyer_vat" and is_own_vat(value, company) or key == "buyer_kvk" and value == compact(company.get("kvk")):
+            continue
         # An added country prefix is fine.
-        if value and value not in compact and not (key.endswith("_vat") and value[2:] in compact):
+        if value and value not in printed_text and not (key.endswith("_vat") and value[2:] in printed_text):
             problems.append(f"{label} {data[key]} is not printed on the invoice.")
     printed = printed_amounts(text)
     for key, label in AMOUNTS.items():
@@ -82,7 +82,7 @@ def not_on_invoice(data: dict, text: str) -> list[str]:
     return problems
 
 
-def _supplier_vat_from_footer(text: str) -> str:
+def supplier_vat_from_footer(text: str) -> str:
     """The VAT number printed on one line with a KvK number or IBAN belongs to the supplier."""
     found = set()
     for line in text.splitlines():
@@ -91,12 +91,12 @@ def _supplier_vat_from_footer(text: str) -> str:
     return found.pop() if len(found) == 1 else ""
 
 
-def extraction_problems(data: dict, text: str) -> list[str]:
+def extraction_problems(data: dict, text: str, company: dict | None = None) -> list[str]:
     """What the AI should look at again."""
-    problems = not_on_invoice(data, text)
+    problems = not_on_invoice(data, text, company)
 
-    vat = _supplier_vat_from_footer(text)
-    if vat and _compact(data.get("supplier_vat")) != vat:
+    vat = supplier_vat_from_footer(text)
+    if vat and compact(data.get("supplier_vat")) != vat:
         problems.append(
             f"The company with VAT number {vat} is the supplier: its VAT number is printed with its bank or KvK "
             "details. The addressee is the buyer. Check the names, addresses and numbers of both."
@@ -124,6 +124,6 @@ def extraction_problems(data: dict, text: str) -> list[str]:
     return problems
 
 
-def check_against_text(data: dict, text: str) -> list[dict]:
+def check_against_text(data: dict, text: str, company: dict | None = None) -> list[dict]:
     """Warnings for the Checks tab."""
-    return [{"severity": "warn", "code": "not-on-invoice", "message": message} for message in not_on_invoice(data, text)]
+    return [{"severity": "warn", "code": "not-on-invoice", "message": message} for message in not_on_invoice(data, text, company)]

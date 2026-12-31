@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from extractor import extract_invoice, save_correction, load_corrections
 from llm_settings import load_llm_settings
+from my_company import load_my_company
 from ubl_builder import write_ubl
 
 # ── Colour helpers ────────────────────────────────────────────────────────────
@@ -377,7 +378,7 @@ def main():
     print(f"Correction examples in store: {len(load_corrections())}")
 
     # ── Extract ───────────────────────────────────────────────────────────────
-    extracted = extract_invoice(invoice_path, load_llm_settings(model=args.model))
+    extracted = extract_invoice(invoice_path, load_llm_settings(model=args.model), load_my_company())
     raw_text  = extracted.pop("_raw_text", "")
 
     print(f"\n{green('✓')} Extraction complete. Starting review...\n")

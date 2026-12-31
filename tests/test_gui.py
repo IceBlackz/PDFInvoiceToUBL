@@ -15,6 +15,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 import gui_qt
 from ai_settings_dialog import AiSettingsDialog
 from llm_providers import ModelChoices, normalise_llm_config
+from my_company import load_my_company
 from ubl_samples import SAMPLES
 
 INVOICE = {
@@ -141,6 +142,28 @@ class GuiTest(unittest.TestCase):
             self.assertEqual(dialog.selected_model(), "claude-haiku-5-5")
             dialog.model_combo.setCurrentText("claude-something-new")
             self.assertEqual(dialog.selected_model(), "claude-something-new")
+
+    def test_my_company_dialog_saves_and_fills_the_open_invoice(self):
+        (path,) = self.add_invoices("a.pdf")
+        invoice = {**INVOICE, "buyer_vat": "", "buyer_kvk": "", "buyer_name": "J. Jansen"}
+        self.window._extraction_done(path, {**invoice, "_raw_text": "Factuur aan Klant Fictief"})
+        own = {"name": "Klant Fictief BV", "vat": "NL987654321B01", "kvk": "87654321", "address": "Kerkweg 5",
+               "postcode": "3511 AA", "city": "Utrecht", "country": "NL"}
+
+        def fill_in(dialog):
+            self.assertEqual(dialog.edits["name"].text(), "J. Jansen")
+            for key, value in own.items():
+                dialog.edits[key].setText(value)
+            dialog._save()
+            return dialog.result()
+
+        with patch("gui_qt.MyCompanyDialog.exec", fill_in):
+            self.window._open_my_company()
+
+        self.assertEqual(load_my_company()["kvk"], "87654321")
+        self.assertEqual(self.window.fields["buyer_name"].text(), "Klant Fictief BV")
+        self.assertEqual(self.window.fields["buyer_kvk"].text(), "87654321")
+        self.assertEqual(self.window.ubl_xml, "")
 
     def test_large_pages_can_be_scrolled(self):
         self.window.resize(1100, 680)

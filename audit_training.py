@@ -6,12 +6,12 @@ import json
 import argparse
 from collections import Counter, defaultdict
 from hashlib import sha256
-from pathlib import Path
 
+from app_paths import data_file, save_json
 from invoice_checks import validate_invoice_data
 
 
-CORRECTIONS_FILE = Path(__file__).parent / "corrections.json"
+CORRECTIONS_FILE = data_file("corrections.json")
 
 
 def _correction_payload(entry: dict) -> dict:
@@ -72,10 +72,7 @@ def _write_cleaned(entries: list[dict], stats: dict):
     backup = CORRECTIONS_FILE.with_suffix(".before-cleanup.json")
     if CORRECTIONS_FILE.exists() and not backup.exists():
         backup.write_text(CORRECTIONS_FILE.read_text(encoding="utf-8"), encoding="utf-8")
-    CORRECTIONS_FILE.write_text(
-        json.dumps(entries, ensure_ascii=False, indent=2),
-        encoding="utf-8"
-    )
+    save_json(CORRECTIONS_FILE, entries)
     print("\nCleaned corrections.json")
     print(f"Backup: {backup.name}")
     for key in ("duplicates_removed", "error_examples_removed", "warning_examples_removed", "kept"):

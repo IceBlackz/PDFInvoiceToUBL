@@ -18,8 +18,8 @@ Before creating a release:
 5. Tag and push the release:
 
 ```powershell
-git tag v0.10.0
-git push origin v0.10.0
+git tag v0.11.0
+git push origin v0.11.0
 ```
 
 The `Build Installers` workflow builds both installers and publishes them to the tagged GitHub Release.
@@ -29,7 +29,7 @@ The `Build Installers` workflow builds both installers and publishes them to the
 Requirements:
 
 - Windows 10/11 x64
-- Python 3.12
+- Python 3.14
 - Inno Setup 6
 
 Build locally from PowerShell:
@@ -41,7 +41,7 @@ Build locally from PowerShell:
 Output:
 
 ```text
-release\InvoiceAI-0.10.0-windows-x64-setup.exe
+release\InvoiceAI-0.11.0-windows-x64-setup.exe
 ```
 
 The setup installs `InvoiceAI.exe`, release notes, license text, Start Menu shortcut, and an optional desktop shortcut.
@@ -50,26 +50,26 @@ The setup installs `InvoiceAI.exe`, release notes, license text, Start Menu shor
 
 Requirements:
 
-- Python 3.12
+- Python 3.14
 - `dpkg-deb`
 - Runtime desktop libraries listed in `packaging/linux/build_deb.sh`
 
 Build locally from Linux:
 
 ```bash
-PYTHON=python3.12 bash packaging/linux/build_deb.sh
+bash packaging/linux/build_deb.sh
 ```
 
 Output:
 
 ```text
-release/invoice-ai-ubl_0.10.0_amd64.deb
+release/invoice-ai-ubl_0.11.0_amd64.deb
 ```
 
 Install:
 
 ```bash
-sudo apt install ./release/invoice-ai-ubl_0.10.0_amd64.deb
+sudo apt install ./release/invoice-ai-ubl_0.11.0_amd64.deb
 ```
 
 Run:

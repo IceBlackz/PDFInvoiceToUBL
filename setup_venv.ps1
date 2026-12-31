@@ -1,5 +1,5 @@
 param(
-    [string]$PythonVersion = "3.12"
+    [string]$PythonVersion = "3.14"
 )
 
 $ErrorActionPreference = "Stop"
@@ -12,7 +12,7 @@ if (-not (Get-Command py -ErrorAction SilentlyContinue)) {
 }
 
 py -$PythonVersion --version
-py -$PythonVersion -m venv .venv
+py -$PythonVersion -m venv --clear .venv
 
 & .\.venv\Scripts\python.exe -m pip install --upgrade pip
 & .\.venv\Scripts\python.exe -m pip install -r requirements.txt

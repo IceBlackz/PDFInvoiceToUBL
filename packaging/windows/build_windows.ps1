@@ -1,6 +1,6 @@
 param(
     [string]$Python = "py",
-    [string]$PythonVersion = "3.12",
+    [string]$PythonVersion = "3.14",
     [string]$Version = ""
 )
 
@@ -38,15 +38,13 @@ Invoke-Checked $Python ($PythonArgs + @("-m", "PyInstaller", "packaging\invoice_
 
 $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
 if (-not $iscc) {
-    $default = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-    if (Test-Path $default) {
-        $isccPath = $default
-    }
+    $isccPath = "$env:ProgramFiles\Inno Setup 7", "${env:ProgramFiles(x86)}\Inno Setup 7", "${env:ProgramFiles(x86)}\Inno Setup 6" |
+        ForEach-Object { Join-Path $_ "ISCC.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1
 } else {
     $isccPath = $iscc.Source
 }
 if (-not $isccPath) {
-    throw "Inno Setup 6 compiler (ISCC.exe) was not found. Install it from https://jrsoftware.org/isinfo.php."
+    throw "Inno Setup compiler (ISCC.exe) was not found. Install it from https://jrsoftware.org/isinfo.php."
 }
 
 New-Item -ItemType Directory -Force -Path release | Out-Null

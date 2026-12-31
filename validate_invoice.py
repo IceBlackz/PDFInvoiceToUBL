@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from invoice_checks import validate_invoice_data
+from peppol_checks import validate_for_export
 
 
 def main() -> int:
@@ -19,7 +19,7 @@ def main() -> int:
     data = json.loads(path.read_text(encoding="utf-8"))
     data.pop("_raw_text", None)
 
-    issues = validate_invoice_data(data)
+    issues = validate_for_export(data)
     if not issues:
         print("OK: no internal invoice-data issues found.")
         return 0

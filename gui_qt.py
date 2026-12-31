@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json
+import os
 import sys
 import traceback
 from datetime import datetime, timedelta, timezone
@@ -12,8 +12,8 @@ try:
     from PySide6.QtCore import QEvent, QMimeData, QPoint, Qt, QThread, QTimer, QUrl, Signal
     from PySide6.QtGui import QBrush, QColor, QDesktopServices, QDrag, QImage, QPainter, QPen, QPixmap
     from PySide6.QtWidgets import (
-    QAbstractItemView,
-    QApplication,
+        QAbstractItemView,
+        QApplication,
         QCheckBox,
         QComboBox,
         QDialog,
@@ -30,7 +30,6 @@ try:
         QMessageBox,
         QPushButton,
         QScrollArea,
-        QSizePolicy,
         QSpinBox,
         QSplitter,
         QStatusBar,
@@ -53,11 +52,10 @@ except ModuleNotFoundError as exc:
 
 from app_config import (
     APP_VERSION,
-    DEFAULT_MODEL,
     ENUM_FIELDS_DATA,
+    FIELD_TIPS,
     HEADER_SECTIONS_DEF,
     ITEM_COLS_DEF,
-    MANDATORY,
     RELEASE_NOTES_FILE,
     TAX_COLS_DEF,
     enum_display_to_code,
@@ -69,6 +67,17 @@ from app_config import (
     to_float,
     STRINGS,
 )
+from ai_settings_dialog import (
+    AiSettingsDialog,
+    ModelListWorker,
+    fill_model_combo,
+    fill_provider_combo,
+    start_worker,
+    wait_for_workers,
+)
+from batch_store import load_batch_queue, queue_has_missing_files, save_batch_queue
+from llm_providers import is_cloud_provider, sends_data_off_network
+from llm_settings import load_llm_settings, migrate_plaintext_key, save_llm_settings
 from output_naming import DEFAULT_OUTPUT_BLOCKS, OUTPUT_NAME_BLOCKS, build_output_filename
 
 
@@ -162,6 +171,11 @@ QPushButton[class="warn"] {
 QPushButton[class="warn"]:hover {
     background: #78350f;
 }
+QPushButton[class="primary"]:disabled, QPushButton[class="success"]:disabled,
+QPushButton[class="danger"]:disabled, QPushButton[class="warn"]:disabled {
+    background: #27272a;
+    color: #94a3b8;
+}
 QTabWidget::pane {
     border: 1px solid #3f3f46;
 }
@@ -252,6 +266,10 @@ class AutoOpenComboBox(QComboBox):
         if editable and self.lineEdit() and not self._line_edit_filter_installed:
             self.lineEdit().installEventFilter(self)
             self._line_edit_filter_installed = True
+
+    def wheelEvent(self, event):
+        # Scrolling the form must never change a value under the mouse pointer.
+        event.ignore()
 
     def focusInEvent(self, event):
         super().focusInEvent(event)
@@ -538,8 +556,8 @@ class DropLineEdit(QLineEdit):
 
 class ExtractWorker(QThread):
     status = Signal(str)
-    done = Signal(dict)
-    failed = Signal(str)
+    done = Signal(str, dict)  # path, extracted data
+    failed = Signal(str, str)  # path, message
 
     def __init__(self, path: str, llm_config: dict):
         super().__init__()
@@ -551,13 +569,24 @@ class ExtractWorker(QThread):
             from extractor import extract_invoice, load_corrections
 
             n = len(load_corrections())
-            provider = self.llm_config.get("label") or self.llm_config.get("provider") or "LLM"
-            model = self.llm_config.get("model") or DEFAULT_MODEL
-            self.status.emit(f"Running {provider} / {model} with {n} reviewed example(s)...")
-            data = extract_invoice(self.path, self.llm_config)
-            self.done.emit(data)
+            self.status.emit(
+                f"Running {self.llm_config['label']} / {self.llm_config['model']} with {n} reviewed example(s)..."
+            )
+            self.done.emit(self.path, extract_invoice(self.path, self.llm_config))
+        except Exception as exc:
+            self.failed.emit(self.path, f"{exc}\n\n--- Technical details ---\n{traceback.format_exc()}")
+
+
+class GpuWorker(QThread):
+    done = Signal(dict)
+
+    def run(self):
+        try:
+            from extractor import detect_gpu
+
+            self.done.emit(detect_gpu())
         except Exception:
-            self.failed.emit(traceback.format_exc())
+            self.done.emit({})
 
 
 class UpdateCheckWorker(QThread):
@@ -602,7 +631,8 @@ class InvoiceQtApp(QMainWindow):
 
         cfg = load_config()
         self.lang = cfg.get("lang", "en")
-        self.llm_config = dict(cfg.get("llm", {}))
+        migrate_plaintext_key()
+        self.llm_config = load_llm_settings()
         self.update_config = dict(cfg.get("updates", {}))
         self.update_repo = self.update_config.get("repo") or DEFAULT_RELEASE_REPO
         self.invoice_path = preload or ""
@@ -613,11 +643,14 @@ class InvoiceQtApp(QMainWindow):
         self.output_blocks = [block for block in saved_blocks if block in allowed_blocks] or list(DEFAULT_OUTPUT_BLOCKS)
         self.output_dir = cfg.get("output_dir", "")
         self._refreshing_batch_table = False
-        self.current_model = cfg.get("last_model", DEFAULT_MODEL)
         self.overlay_dx = int(cfg.get("overlay_dx", 0) or 0)
         self.overlay_dy = int(cfg.get("overlay_dy", 0) or 0)
         self.gpu_info = None
-        self.recommended_model = None
+        self._loading_form = False
+        self._batch_save_timer = QTimer(self)
+        self._batch_save_timer.setSingleShot(True)
+        self._batch_save_timer.setInterval(800)
+        self._batch_save_timer.timeout.connect(self._save_batch_queue)
         self.raw_text = ""
         self.extracted: dict = {}
         self.page_images: list[QPixmap] = []
@@ -644,6 +677,7 @@ class InvoiceQtApp(QMainWindow):
         if preload:
             self.path_edit.setText(preload)
             self._load_preview(preload)
+        self._restore_batch_queue(open_current=not preload)
         QTimer.singleShot(50, self._startup_checks)
 
     def s(self, key: str, *args):
@@ -675,10 +709,17 @@ class InvoiceQtApp(QMainWindow):
         self.setStatusBar(status)
         self.status_label = QLabel(self.s("status_start"))
         status.addWidget(self.status_label, 1)
+        self.gpu_label = QLabel("")
+        status.addPermanentWidget(self.gpu_label)
+        self.training_label = QLabel("")
+        status.addPermanentWidget(self.training_label)
 
     def _startup_checks(self):
-        self._refresh_models_async()
-        self._detect_gpu_async()
+        worker = GpuWorker()
+        worker.done.connect(self._gpu_detected)
+        start_worker(worker)
+        if is_cloud_provider(self.llm_config["provider"]):
+            self._refresh_models()  # Local models wait for _gpu_detected: the suggestion needs it.
         self._start_update_service()
 
     def _start_update_service(self):
@@ -690,47 +731,35 @@ class InvoiceQtApp(QMainWindow):
         self.update_timer.timeout.connect(lambda: self._check_for_updates(manual=False))
         self.update_timer.start()
 
-    def _current_llm_config(self) -> dict:
-        from extractor import normalise_llm_config
-
-        provider = self.provider_combo.currentData() if hasattr(self, "provider_combo") else None
-        config = {
-            "provider": provider,
-            "base_url": self.server_url_edit.text().strip() if hasattr(self, "server_url_edit") else "",
-            "api_key": self.api_key_edit.text() if hasattr(self, "api_key_edit") else "",
-            "model": self.model_combo.currentText().strip() if hasattr(self, "model_combo") else self.current_model,
-        }
-        return normalise_llm_config(config)
-
-    def _save_llm_config_from_ui(self):
-        if not hasattr(self, "model_combo"):
-            return
-        llm = self._current_llm_config()
-        self.llm_config = llm
-        self.current_model = llm["model"]
-        save_config({"llm": llm, "last_model": llm["model"]})
-
     def _provider_changed(self):
-        from extractor import LLM_PROVIDER_PRESETS, normalise_llm_config
-
         provider = self.provider_combo.currentData()
-        preset = LLM_PROVIDER_PRESETS.get(provider, LLM_PROVIDER_PRESETS["ollama"])
-        previous_provider = self.llm_config.get("provider")
-        current_model = self.model_combo.currentText().strip() if hasattr(self, "model_combo") else self.current_model
-        if previous_provider and previous_provider != provider:
-            current_model = preset.get("default_model") or DEFAULT_MODEL
-        config = {
-            "provider": provider,
-            "base_url": preset["base_url"],
-            "model": current_model or preset.get("default_model") or DEFAULT_MODEL,
-        }
-        if preset.get("api_key"):
-            config["api_key"] = preset["api_key"]
-        llm = normalise_llm_config(config)
-        self.server_url_edit.setText(llm["base_url"])
-        self.api_key_edit.setText(llm.get("api_key", ""))
-        self._save_llm_config_from_ui()
-        self._set_status(f"Server set to {llm['label']} at {llm['base_url']}")
+        if not provider or provider == self.llm_config["provider"]:
+            return
+        llm = load_llm_settings(provider)
+        if is_cloud_provider(provider) and not llm["api_key"]:
+            self._open_ai_settings(provider)  # Cancelling keeps the working provider.
+            return
+        save_llm_settings(llm)
+        self._apply_llm_config(llm)
+
+    def _model_changed(self):
+        model = self.model_combo.currentData()
+        if model and model != self.llm_config["model"]:
+            self.llm_config["model"] = model
+            save_llm_settings(self.llm_config)
+
+    def _open_ai_settings(self, provider: str | None = None):
+        dialog = AiSettingsDialog(self, self.s, (self.gpu_info or {}).get("vram_mb"), provider)
+        dialog.exec()
+        dialog.deleteLater()
+        self._apply_llm_config(load_llm_settings())
+
+    def _apply_llm_config(self, llm: dict):
+        self.llm_config = llm
+        self.provider_combo.blockSignals(True)
+        self.provider_combo.setCurrentIndex(self.provider_combo.findData(llm["provider"]))
+        self.provider_combo.blockSignals(False)
+        self._refresh_models()
 
     def _build_topbar(self):
         bar = QFrame()
@@ -747,6 +776,7 @@ class InvoiceQtApp(QMainWindow):
         layout.addWidget(version)
 
         self.path_edit = QLineEdit(self.invoice_path)
+        self.path_edit.setMinimumWidth(140)
         self.path_edit.setPlaceholderText("Choose an invoice PDF or image...")
         layout.addWidget(self.path_edit, 2)
 
@@ -758,44 +788,21 @@ class InvoiceQtApp(QMainWindow):
         self.extract_btn.clicked.connect(self._run_extraction)
         layout.addWidget(self.extract_btn)
 
-        from extractor import LLM_PROVIDER_PRESETS, normalise_llm_config
-
-        current_llm = normalise_llm_config(self.llm_config, self.current_model)
-        layout.addWidget(QLabel("Server:"))
+        layout.addWidget(QLabel(self.s("ai_lbl")))
         self.provider_combo = AutoOpenComboBox()
-        self.provider_keys = list(LLM_PROVIDER_PRESETS.keys())
-        for key in self.provider_keys:
-            self.provider_combo.addItem(LLM_PROVIDER_PRESETS[key]["label"], key)
-        self.provider_combo.setCurrentIndex(max(0, self.provider_keys.index(current_llm["provider"]) if current_llm["provider"] in self.provider_keys else 0))
+        fill_provider_combo(self.provider_combo, self.s, self.llm_config["provider"])
         self.provider_combo.currentIndexChanged.connect(self._provider_changed)
         layout.addWidget(self.provider_combo)
 
-        self.server_url_edit = QLineEdit(current_llm["base_url"])
-        self.server_url_edit.setMinimumWidth(230)
-        self.server_url_edit.editingFinished.connect(self._save_llm_config_from_ui)
-        layout.addWidget(self.server_url_edit)
-
-        self.api_key_edit = QLineEdit(current_llm.get("api_key", ""))
-        self.api_key_edit.setPlaceholderText("API key")
-        self.api_key_edit.setEchoMode(QLineEdit.Password)
-        self.api_key_edit.setMaximumWidth(130)
-        self.api_key_edit.editingFinished.connect(self._save_llm_config_from_ui)
-        layout.addWidget(self.api_key_edit)
-
-        layout.addWidget(QLabel(self.s("model_lbl")))
         self.model_combo = AutoOpenComboBox()
-        self.model_combo.addItem(current_llm["model"])
-        self.model_combo.setMinimumWidth(250)
-        self.model_combo.currentTextChanged.connect(lambda _text: self._save_llm_config_from_ui())
+        self.model_combo.addItem(self.llm_config["model"], self.llm_config["model"])
+        self.model_combo.setMinimumWidth(230)
+        self.model_combo.currentIndexChanged.connect(self._model_changed)
         layout.addWidget(self.model_combo)
 
-        refresh = make_button(self.s("refresh"))
-        refresh.clicked.connect(self._refresh_models_async)
-        layout.addWidget(refresh)
-
-        test = make_button("Test")
-        test.clicked.connect(self._test_llm_connection)
-        layout.addWidget(test)
+        settings = make_button(self.s("ai_settings"))
+        settings.clicked.connect(lambda: self._open_ai_settings())
+        layout.addWidget(settings)
 
         notes = make_button("Notes")
         notes.clicked.connect(self._show_release_notes)
@@ -806,12 +813,6 @@ class InvoiceQtApp(QMainWindow):
         updates.clicked.connect(lambda: self._check_for_updates(manual=True))
         layout.addWidget(updates)
 
-        self.gpu_label = QLabel("")
-        layout.addWidget(self.gpu_label)
-        self.training_label = QLabel("")
-        layout.addWidget(self.training_label)
-
-        layout.addStretch(1)
         for code in ("en", "nl"):
             btn = make_button(code.upper(), "primary" if code == self.lang else "")
             btn.clicked.connect(lambda checked=False, c=code: self._switch_lang(c))
@@ -875,10 +876,10 @@ class InvoiceQtApp(QMainWindow):
         self.preview.setAlignment(Qt.AlignCenter)
         self.preview.setToolTip("Drag boxed PDF text into a field or table cell.")
         self.preview.setStyleSheet("background:#303033; color:#cbd5e1;")
-        self.preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.preview.adjustSize()
         scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(self.preview)
+        scroll.setAlignment(Qt.AlignCenter)
+        scroll.setWidget(self.preview)  # Not resizable: the page keeps its size and scrolls.
         layout.addWidget(scroll, 1)
         return panel
 
@@ -920,9 +921,12 @@ class InvoiceQtApp(QMainWindow):
                     values, tip = get_enum_values(key, self.lang)
                     widget.addItems(values)
                     widget.setEditable(True)
+                    if key == "zero_vat_reason":
+                        widget.setCurrentText("")
                     widget.setToolTip(tip)
                 else:
                     widget = DropLineEdit()
+                    widget.setToolTip(FIELD_TIPS.get(key, ""))
                     if san_fn:
                         widget.editingFinished.connect(lambda w=widget, f=san_fn: w.setText(f(w.text())))
                 if isinstance(widget, QComboBox) and widget.lineEdit():
@@ -1184,7 +1188,7 @@ class InvoiceQtApp(QMainWindow):
         self.update_worker.done.connect(lambda update, is_manual=manual: self._on_update_check_done(update, is_manual))
         self.update_worker.failed.connect(lambda error, is_manual=manual: self._on_update_check_failed(error, is_manual))
         self.update_worker.finished.connect(lambda: setattr(self, "update_worker", None))
-        self.update_worker.start()
+        start_worker(self.update_worker)
 
     def _on_update_check_done(self, update, manual: bool):
         self._mark_update_checked()
@@ -1212,7 +1216,10 @@ class InvoiceQtApp(QMainWindow):
         message = QMessageBox(self)
         message.setWindowTitle("Update available")
         message.setText(f"Invoice AI v{update.version} is available.")
-        asset_text = f"Installer: {update.asset.name}" if update.asset else "No installer matched this platform. Open the release page instead."
+        asset_text = (
+            f"Installer: {update.asset.name}" if update.asset
+            else update.verification_error or "No installer matched this platform. Open the release page instead."
+        )
         notes = update.notes.strip()
         if len(notes) > 900:
             notes = notes[:900].rstrip() + "\n..."
@@ -1245,7 +1252,7 @@ class InvoiceQtApp(QMainWindow):
         self.update_download_worker.done.connect(self._on_update_download_done)
         self.update_download_worker.failed.connect(lambda error: show_copyable_error(self, "Update download failed", error))
         self.update_download_worker.finished.connect(lambda: setattr(self, "update_download_worker", None))
-        self.update_download_worker.start()
+        start_worker(self.update_download_worker)
 
     def _on_update_download_done(self, path: str):
         self._set_status(f"Downloaded update installer: {path}")
@@ -1273,15 +1280,18 @@ class InvoiceQtApp(QMainWindow):
 
     def _refresh_actions(self):
         has_data = bool(self.extracted)
-        self.save_training_btn.setEnabled(has_data)
+        self.save_training_btn.setEnabled(has_data and bool(self.raw_text))  # Restored invoices have no text.
         self.run_checks_btn.setEnabled(has_data)
         self.generate_btn.setEnabled(has_data)
         self.save_ubl_btn.setEnabled(has_data)
         self._refresh_batch_actions()
 
     def _mark_dirty(self, *_):
-        if self.extracted:
+        if self.extracted and not self._loading_form:
             self._set_hint("hint_training")
+            # The XML no longer matches the fields; saving generates it again.
+            self.ubl_xml = ""
+            self.ubl_text.clear()
             if 0 <= self.current_batch_index < len(self.batch_items):
                 self.batch_items[self.current_batch_index]["status"] = "Reviewed"
                 self._refresh_batch_table(keep_selection=True)
@@ -1321,6 +1331,30 @@ class InvoiceQtApp(QMainWindow):
         if first_new_index >= 0:
             self._open_batch_item(first_new_index)
 
+    def _batch_index_for(self, path: str) -> int:
+        return next((i for i, item in enumerate(self.batch_items) if item["path"] == path), -1)
+
+    def _restore_batch_queue(self, open_current: bool):
+        self.batch_items, index = load_batch_queue()
+        self._refresh_batch_table()
+        missing = queue_has_missing_files(self.batch_items)
+        if missing:
+            self._set_status(f"{len(missing)} invoice(s) in the batch can no longer be found.")
+        if open_current and index >= 0 and self.batch_items[index]["path"] not in missing:
+            self._open_batch_item(index)
+
+    def _save_batch_queue(self):
+        try:
+            save_batch_queue(self.batch_items, self.current_batch_index)
+        except OSError as exc:
+            self._set_status(f"Could not save the batch queue: {exc}")
+
+    def closeEvent(self, event):
+        self._batch_save_timer.stop()
+        self._store_current_batch_state()
+        self._save_batch_queue()
+        super().closeEvent(event)
+
     def _clear_invoice_state(self):
         self.extracted = {}
         self.raw_text = ""
@@ -1350,7 +1384,7 @@ class InvoiceQtApp(QMainWindow):
             item["data"] = self._collect_all()
             item["raw_text"] = self.raw_text
             item["ubl_xml"] = self.ubl_xml
-            if item.get("status") not in {"Saved", "Failed"}:
+            if item.get("status") in {"Queued", "Extracted"}:
                 item["status"] = "Reviewed"
 
     def _open_batch_item(self, index: int):
@@ -1399,6 +1433,7 @@ class InvoiceQtApp(QMainWindow):
             self.batch_table.setCurrentCell(selected, 0)
         self._refreshing_batch_table = False
         self._refresh_batch_actions()
+        self._batch_save_timer.start()
 
     def _refresh_batch_actions(self):
         count = len(self.batch_items)
@@ -1567,46 +1602,84 @@ class InvoiceQtApp(QMainWindow):
         if not Path(path).exists():
             show_copyable_error(self, "File not found", self.s("not_found", path))
             return
-        self.invoice_path = path
+        llm = dict(self.llm_config)
+        if is_cloud_provider(llm["provider"]) and not llm["api_key"]:
+            self._open_ai_settings()
+            return
+        if not self._confirm_cloud_use(llm):
+            return
+        if path != self.invoice_path:
+            self._store_current_batch_state()
+            self.current_batch_index = self._batch_index_for(path)
+            self.invoice_path = path
+            self._clear_invoice_state()
+            self._load_preview(path)
         self.extract_btn.setEnabled(False)
         self.extract_btn.setText(self.s("extracting"))
         self._set_hint("hint_extracting")
         self._set_status("Starting extraction...")
-        llm = self._current_llm_config()
-        self._save_llm_config_from_ui()
         self.worker = ExtractWorker(path, llm)
         self.worker.status.connect(self._set_status)
         self.worker.done.connect(self._extraction_done)
         self.worker.failed.connect(self._extraction_failed)
-        self.worker.start()
+        start_worker(self.worker)
 
-    def _extraction_done(self, data: dict):
-        self.raw_text = data.pop("_raw_text", "")
-        self.extracted = data
+    def _confirm_cloud_use(self, llm: dict) -> bool:
+        """Ask once per provider address before invoice text leaves the network."""
+        if not sends_data_off_network(llm):
+            return True
+        agreed = list(load_config().get("cloud_consent") or [])
+        if llm["base_url"] in agreed:
+            return True
+        answer = QMessageBox.question(
+            self, self.s("ai_consent_title"), self.s("ai_consent", llm["label"], llm["base_url"])
+        )
+        if answer != QMessageBox.Yes:
+            return False
+        save_config({"cloud_consent": agreed + [llm["base_url"]]})
+        return True
+
+    def _extraction_done(self, path: str, data: dict):
+        raw_text = data.pop("_raw_text", "")
         self.extract_btn.setEnabled(True)
         self.extract_btn.setText(self.s("extract"))
+        index = self._batch_index_for(path)
+        if index >= 0:
+            self.batch_items[index].update(status="Extracted", data=dict(data), raw_text=raw_text, ubl_xml="")
+        if path != self.invoice_path:
+            # The user opened another invoice meanwhile; leave that form alone.
+            self._refresh_batch_table(keep_selection=True)
+            self._set_status(self.s("status_done_other", Path(path).name))
+            return
+        self.raw_text = raw_text
+        self.extracted = data
+        self.ubl_xml = ""
+        self.ubl_text.clear()
         self._populate_form()
         self._set_status(self.s("status_done"))
         self._set_hint("hint_details")
         self._refresh_actions()
         self._refresh_training_count()
-        if 0 <= self.current_batch_index < len(self.batch_items):
-            self.batch_items[self.current_batch_index]["status"] = "Extracted"
-            self.batch_items[self.current_batch_index]["data"] = dict(self.extracted)
-            self.batch_items[self.current_batch_index]["raw_text"] = self.raw_text
-            self.batch_items[self.current_batch_index]["ubl_xml"] = ""
-            self._refresh_batch_table(keep_selection=True)
+        self._refresh_batch_table(keep_selection=True)
 
-    def _extraction_failed(self, message: str):
+    def _extraction_failed(self, path: str, message: str):
         self.extract_btn.setEnabled(True)
         self.extract_btn.setText(self.s("extract"))
-        self._set_status(self.s("status_error", message))
-        if 0 <= self.current_batch_index < len(self.batch_items):
-            self.batch_items[self.current_batch_index]["status"] = "Failed"
+        self._set_status(self.s("status_error", message.splitlines()[0]))
+        index = self._batch_index_for(path)
+        if index >= 0:
+            self.batch_items[index]["status"] = "Failed"
             self._refresh_batch_table(keep_selection=True)
         show_copyable_error(self, "Extraction failed", message)
 
     def _populate_form(self):
+        self._loading_form = True
+        try:
+            self._fill_form()
+        finally:
+            self._loading_form = False
+
+    def _fill_form(self):
         for _, fields in HEADER_SECTIONS_DEF:
             for key, san_fn, _ in fields:
                 value = self.extracted.get(key) or ""
@@ -1640,7 +1713,13 @@ class InvoiceQtApp(QMainWindow):
                     row[cid] = ""
                 else:
                     row[cid] = str(item.get(cid, "") or "")
-            self.item_rows.append(self._recalc_item(row))
+            extracted_net = row["net_amount"]
+            row = self._recalc_item(row)
+            # Keep the invoice's own amount, so the checks can flag a mismatch.
+            if extracted_net and extracted_net != row["net_amount"]:
+                row["net_amount"] = extracted_net
+                row["net_incl_vat"] = f"{to_float(extracted_net) * (1 + to_float(row['vat_rate']) / 100):.2f}"
+            self.item_rows.append(row)
         self._refresh_tax_table()
         self._refresh_items_table()
         self._run_checks(switch_tab=False)
@@ -1726,9 +1805,9 @@ class InvoiceQtApp(QMainWindow):
             dpu = to_float(row.get("discount_unit", ""))
             if price and qty:
                 if pct and not dpu:
-                    row["discount_unit"] = f"{price * pct / 100:.4g}"
+                    row["discount_unit"] = f"{price * pct / 100:.6f}".rstrip("0").rstrip(".")
                 elif dpu and not pct:
-                    row["discount_pct"] = f"{dpu / price * 100:.4g}"
+                    row["discount_pct"] = f"{dpu / price * 100:.4f}".rstrip("0").rstrip(".")
                 net = (price - to_float(row.get("discount_unit", ""))) * qty
                 row["net_amount"] = f"{net:.2f}"
                 row["net_incl_vat"] = f"{net * (1 + to_float(row.get('vat_rate', '')) / 100):.2f}"
@@ -1762,9 +1841,12 @@ class InvoiceQtApp(QMainWindow):
     def _run_checks(self, switch_tab: bool = True):
         if not self.extracted:
             return
-        from invoice_checks import validate_invoice_data
+        from peppol_checks import validate_for_export
 
-        issues = validate_invoice_data(self._collect_all())
+        from evidence import check_against_text
+
+        data = self._collect_all()
+        issues = validate_for_export(data) + check_against_text(data, self.raw_text)
         self.checks_table.setRowCount(len(issues))
         colors = {"error": "#fb7185", "warn": "#facc15", "ok": "#34d399"}
         for row, issue in enumerate(issues):
@@ -1786,9 +1868,9 @@ class InvoiceQtApp(QMainWindow):
         if not self.extracted:
             return
         data = self._collect_all()
-        from invoice_checks import validate_invoice_data
+        from peppol_checks import validate_for_export
 
-        errors = [issue for issue in validate_invoice_data(data) if issue["severity"] == "error"]
+        errors = [issue for issue in validate_for_export(data) if issue["severity"] == "error"]
         if errors:
             preview = "\n".join(f"- {issue['message']}" for issue in errors[:8])
             if len(errors) > 8:
@@ -1883,11 +1965,11 @@ class InvoiceQtApp(QMainWindow):
             return
         if QMessageBox.question(self, "Delete training example", "Delete selected reviewed example?") != QMessageBox.Yes:
             return
-        from extractor import CORRECTIONS_FILE, load_corrections
+        from extractor import load_corrections, save_corrections
 
         selected = self.training_examples[row]
         examples = [entry for entry in load_corrections() if entry != selected]
-        CORRECTIONS_FILE.write_text(json.dumps(examples, ensure_ascii=False, indent=2), encoding="utf-8")
+        save_corrections(examples)
         self._refresh_training_count()
         self._refresh_training_list()
 
@@ -1907,73 +1989,38 @@ class InvoiceQtApp(QMainWindow):
         self._refresh_training_count()
         self._refresh_training_list()
 
-    def _refresh_models_async(self):
-        from extractor import filter_invoice_text_models, list_llm_models, recommend_model
+    def _refresh_models(self):
+        """Load the model list in the background; a slow server must not freeze the window."""
+        self._set_status(self.s("ai_loading", self.llm_config["label"]))
+        worker = ModelListWorker(dict(self.llm_config), (self.gpu_info or {}).get("vram_mb"))
+        worker.done.connect(self._models_loaded)
+        start_worker(worker)
 
-        llm = self._current_llm_config()
-        try:
-            models = list_llm_models(llm)
-        except Exception as exc:
-            self._set_status(f"Could not list {llm['label']} models: {exc}")
-            models = []
-        text_models = filter_invoice_text_models(models)
-        self.model_combo.clear()
-        if text_models:
-            self.model_combo.addItems(text_models)
-            suggested = recommend_model(text_models, (self.gpu_info or {}).get("vram_mb"))
-            target = llm["model"] if llm["model"] in text_models else suggested or text_models[0]
-            self.model_combo.setCurrentText(target)
-            hidden = len(models) - len(text_models)
-            suffix = f" ({hidden} non-text model(s) hidden)" if hidden else ""
-            self._set_status(f"{llm['label']}: {len(text_models)} suitable text model(s){suffix}: {', '.join(text_models)}")
-        elif models:
-            self.model_combo.addItems(models)
-            self._set_status(
-                f"{llm['label']}: no suitable invoice text models found. "
-                "Install qwen2.5:7b or ministral-3:3b; vision/embedding/coder models may fail."
-            )
+    def _models_loaded(self, llm: dict, choices):
+        current = self.llm_config
+        if any(llm[key] != current[key] for key in ("provider", "base_url", "api_key")):
+            return  # Settings changed while this list was loading.
+        self.model_combo.blockSignals(True)
+        selected = fill_model_combo(self.model_combo, self.s, llm["provider"], choices, current["model"])
+        self.model_combo.blockSignals(False)
+        if selected and selected != current["model"]:
+            current["model"] = selected
+            save_llm_settings(current)
+        if choices.error:
+            self._set_status(self.s("ai_failed", choices.error.splitlines()[0]))
+        elif not choices.models:
+            self._set_status(self.s("ai_no_models"))
         else:
-            self.model_combo.addItem(llm["model"] or DEFAULT_MODEL)
-        self._save_llm_config_from_ui()
+            self._set_status(self.s("ai_connected", len(choices.models)))
 
-    def _test_llm_connection(self):
-        from extractor import list_llm_models
-
-        llm = self._current_llm_config()
-        try:
-            models = list_llm_models(llm)
-        except Exception:
-            show_copyable_error(
-                self,
-                "Server test failed",
-                f"Could not connect to {llm['label']} at {llm['base_url']}.\n\n{traceback.format_exc()}",
-            )
-            return
-        QMessageBox.information(
-            self,
-            "Server test",
-            f"Connected to {llm['label']} at {llm['base_url']}.\n\nModels found: {len(models)}",
-        )
-
-    def _detect_gpu_async(self):
-        try:
-            from extractor import detect_gpu, recommend_model
-
-            info = detect_gpu()
-            self.gpu_info = info
-            models = [self.model_combo.itemText(i) for i in range(self.model_combo.count())]
-            suggested = recommend_model(models, info.get("vram_mb")) if models else None
-            if info.get("has_gpu"):
-                text = f"{info.get('gpu_name')} ({info.get('vram')})"
-                if suggested:
-                    text += f" | suggested: {suggested}"
-                self.gpu_label.setText(text)
-                if suggested and not self.model_combo.currentText().strip():
-                    self.model_combo.setCurrentText(suggested)
-            else:
-                self.gpu_label.setText(self.s("cpu_only"))
-        except Exception:
-            self.gpu_label.setText("")
+    def _gpu_detected(self, info: dict):
+        self.gpu_info = info
+        if info.get("has_gpu"):
+            self.gpu_label.setText(f"{info.get('gpu_name')} ({info.get('vram')})")
+        else:
+            self.gpu_label.setText(self.s("cpu_only"))
+        if not is_cloud_provider(self.llm_config["provider"]):
+            self._refresh_models()  # The suggestion depends on video memory.
 
     def _switch_lang(self, lang: str):
         save_config({"lang": lang})
@@ -2004,7 +2051,11 @@ def main(argv: list[str] | None = None) -> int:
     app._invoice_window = window
     window.show()
     print("Invoice AI Qt started. Close the window to return to PowerShell.")
-    return app.exec()
+    code = app.exec()
+    if not wait_for_workers(1500):
+        # A request can take minutes. Everything is saved, so do not wait for it.
+        os._exit(code)
+    return code
 
 
 if __name__ == "__main__":

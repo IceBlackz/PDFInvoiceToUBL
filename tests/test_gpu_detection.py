@@ -1,7 +1,8 @@
 import json
 import unittest
 
-from extractor import _parse_windows_gpu_registry_json, filter_invoice_text_models, recommend_model
+from extractor import _parse_windows_gpu_registry_json
+from llm_providers import filter_invoice_text_models, recommend_model
 
 
 class GpuDetectionTest(unittest.TestCase):
@@ -56,6 +57,11 @@ class GpuDetectionTest(unittest.TestCase):
         )
 
         self.assertEqual(model, "qwen2.5:0.5b")
+
+    def test_prefers_larger_model_over_tiny_one_when_memory_allows(self):
+        model = recommend_model(["gpt-oss:20b", "qwen3.5:4b", "qwen3.5:0.8b", "qwen3:0.6b"], 16304)
+
+        self.assertEqual(model, "qwen3.5:4b")
 
     def test_ignores_non_text_models(self):
         model = recommend_model(

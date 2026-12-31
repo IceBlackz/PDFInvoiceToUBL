@@ -10,25 +10,21 @@ Get the latest installers from the GitHub Releases page:
 
 [Invoice AI UBL releases](https://github.com/IceBlackz/PDFInvoiceToUBL/releases/latest)
 
-Current v0.10.0 downloads:
-
-- Windows 10/11: [InvoiceAI-0.10.0-windows-x64-setup.exe](https://github.com/IceBlackz/PDFInvoiceToUBL/releases/download/v0.10.0/InvoiceAI-0.10.0-windows-x64-setup.exe)
-- Debian/Ubuntu: [invoice-ai-ubl_0.10.0_amd64.deb](https://github.com/IceBlackz/PDFInvoiceToUBL/releases/download/v0.10.0/invoice-ai-ubl_0.10.0_amd64.deb)
+Choose the `windows-x64-setup.exe` file for Windows 10/11, or the `amd64.deb` file for Debian/Ubuntu.
 
 ## Install
 
 ### Windows
 
-1. Download `InvoiceAI-0.10.0-windows-x64-setup.exe`.
-2. Run the installer.
-3. Launch `Invoice AI UBL` from the Start Menu or desktop shortcut.
+1. Run the downloaded installer.
+2. Launch `Invoice AI UBL` from the Start Menu or desktop shortcut.
 
 ### Debian/Ubuntu
 
-Download the `.deb`, then install it:
+In the folder with the downloaded file:
 
 ```bash
-sudo apt install ./invoice-ai-ubl_0.10.0_amd64.deb
+sudo apt install ./invoice-ai-ubl_*_amd64.deb
 ```
 
 Launch from the application menu, or run:
@@ -39,26 +35,56 @@ invoice-ai-ubl
 
 ## AI Model Setup
 
-Invoice AI UBL needs an AI backend. For private/offline use, install a local model server such as Ollama. Hosted OpenAI API is also supported, but invoice text is sent to OpenAI when that provider is selected.
+Invoice AI UBL needs an AI model to read invoices. Choose a cloud service or a model on your own computer. Open `AI settings` in the top bar to set it up.
 
-### Recommended Local Setup With Ollama
+| | Cloud (Claude, ChatGPT, Gemini) | Local (Ollama and others) |
+| --- | --- | --- |
+| Accuracy | High, also on complex invoices | Depends on the model and your hardware |
+| Privacy | Invoice text is sent to the provider | Invoice text stays on your computer |
+| Cost | A fraction of a cent to about $0.15 per invoice | Free |
+| Hardware | Any computer | A graphics card is recommended |
+
+### Cloud Setup
+
+1. Open `AI settings` and choose Claude, ChatGPT, or Gemini.
+2. Click `Get a key` to create an API key on the provider's website. API use is billed separately from a ChatGPT, Claude, or Gemini app subscription.
+3. Paste the key. The app connects and lists the available models.
+4. Choose a model and click `Save`.
+
+Suggested models, with a rough cost for one typical invoice (prices checked December 2026):
+
+| Provider | Recommended | Cheapest | Most capable |
+| --- | --- | --- | --- |
+| Claude | Claude Opus 5.6 ($0.07) | Claude Haiku 5.5 ($0.002) | Claude Fable 5.2 ($0.14) |
+| ChatGPT | GPT-6.2 Sol ($0.035) | GPT-6 Luna ($0.002) | GPT-6.3 Astra ($0.14) |
+| Gemini | Gemini Helium ($0.026) | Gemini 3.5 Flash-Lite ($0.008) | Gemini 4 Carbon ($0.07) |
+
+You can also pick any other model from the list, or type a model name.
+
+What to know about privacy:
+
+- The app sends the text of the invoice, plus up to three of your reviewed examples as guidance. It does not send the PDF itself.
+- The app asks for confirmation before it first sends anything to a provider.
+- OpenAI and Gemini requests ask the provider not to store them for later retrieval. Each provider's own data retention terms still apply; Claude Opus 5.6, for example, requires 30-day retention.
+- On Gemini's free tier, Google may use what you send to improve its products. Use a paid key for real invoices.
+- API keys are kept in the credential store of your operating system, not in the settings file. Instead of entering a key, you can set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY`.
+
+### Local Setup With Ollama
 
 1. Install Ollama from [ollama.com](https://ollama.com/).
-2. Pull a model:
-
-```powershell
-ollama pull qwen3.5:0.8b
-```
-
-On a stronger machine, especially with a 16 GB GPU, you can try:
+2. Pull a model that fits your graphics card:
 
 ```powershell
 ollama pull qwen3.5:4b
 ```
 
-3. In Invoice AI UBL, choose `Ollama` as the server.
-4. Click `Refresh` to load available models.
-5. Click `Test` to verify the connection.
+With 10 GB of video memory or more, use the larger model:
+
+```powershell
+ollama pull qwen3.5:9b
+```
+
+3. In `AI settings`, choose `Ollama` and click `Test and refresh`.
 
 ## Basic Usage
 
@@ -70,7 +96,18 @@ ollama pull qwen3.5:4b
 6. Generate the UBL XML.
 7. Save the XML file.
 
-Corrections can be saved as reviewed examples. These examples help future extractions for similar suppliers.
+Save a reviewed invoice as an example, certainly for suppliers you often receive invoices from. The AI sees up to three examples with each new invoice, from the same supplier if possible. With small local models this makes a clear difference.
+
+`Run checks` also reports numbers, dates and totals that are not printed on the invoice. Look at those first: the AI may have made them up.
+
+## UBL Output
+
+The app writes Peppol BIS Billing 3.0 invoices and credit notes. `Run checks` reports what is missing before you export. Points to know:
+
+- **Peppol ID:** leave it empty to use the KvK number, or else the VAT number. Enter it yourself, such as `0106:12345678`, if the party is registered under another number.
+- **0% VAT:** choose the reason, such as reverse charge (btw verlegd) or exempt. The app suggests one when it is not on the invoice.
+- **Credit notes:** choose type 381 and enter the number of the original invoice.
+- **Amounts:** the app never changes invoice amounts to make them fit. Contradictions are reported as errors.
 
 ## Batch Processing
 
@@ -82,6 +119,7 @@ Batch tools include:
 - Output folder selection.
 - `Save UBL & Next` workflow.
 - Configurable output filename building blocks.
+- The queue is kept when you close the app.
 
 The default output filename pattern is:
 
@@ -108,15 +146,15 @@ Unsafe filename characters are cleaned automatically.
 
 | Provider | Default URL | API style |
 | --- | --- | --- |
+| Claude (Anthropic) | `https://api.anthropic.com` | Anthropic Messages API |
+| ChatGPT (OpenAI) | `https://api.openai.com/v1` | OpenAI Responses API |
+| Gemini (Google) | `https://generativelanguage.googleapis.com/v1beta` | Gemini Interactions API |
 | Ollama | `http://localhost:11434` | Ollama native `/api/generate` |
-| OpenAI API | `https://api.openai.com/v1` | OpenAI Responses API |
 | LM Studio | `http://localhost:1234/v1` | OpenAI-compatible |
 | vLLM | `http://localhost:8000/v1` | OpenAI-compatible |
 | llama.cpp | `http://localhost:8080/v1` | OpenAI-compatible |
 | LocalAI | `http://localhost:8080/v1` | OpenAI-compatible |
 | Custom OpenAI-compatible | configurable | OpenAI-compatible |
-
-For OpenAI API, enter an API key in the top bar or set `OPENAI_API_KEY`.
 
 For LM Studio, vLLM, llama.cpp, LocalAI, or another OpenAI-compatible server, start the server first and point the app at its `/v1` endpoint.
 
@@ -129,15 +167,16 @@ Updates are never forced:
 - The app prompts before downloading an installer.
 - The app asks before opening the downloaded installer.
 - Skipped versions are remembered locally.
+- A downloaded installer is only opened if it matches the checksum published with the release.
 
 ## Developer Setup
 
-Use Python 3.12. The OCR dependency currently supports Python `<3.13`, so Python 3.14 is not a good default for development yet.
+Use Python 3.12 or newer; 3.14 is the default.
 
-Recommended Windows setup:
+Recommended Windows setup (this replaces an existing `.venv`):
 
 ```powershell
-.\setup_venv.ps1 -PythonVersion 3.12
+.\setup_venv.ps1
 .\.venv\Scripts\Activate.ps1
 python gui_qt.py
 ```
@@ -148,6 +187,14 @@ Run tests:
 python -m unittest discover -s tests
 ```
 
+Check the UBL output against the official Peppol rules (downloads them on first use):
+
+```powershell
+python -m pip install saxonche lxml
+python tools/peppol_validate.py --samples
+python tools/peppol_validate.py my-invoice.xml
+```
+
 Build installers locally:
 
 ```powershell
@@ -155,7 +202,7 @@ Build installers locally:
 ```
 
 ```bash
-PYTHON=python3.12 bash packaging/linux/build_deb.sh
+bash packaging/linux/build_deb.sh
 ```
 
 ## Release Notes

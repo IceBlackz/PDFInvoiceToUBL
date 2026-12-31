@@ -12,14 +12,14 @@ datas = [
     (str(ROOT / "LICENSE.md"), "."),
 ]
 
-for package in ("rapidocr_onnxruntime", "onnxruntime", "pdfplumber", "pypdfium2"):
+for package in ("rapidocr", "onnxruntime", "pdfplumber", "pypdfium2"):
     datas += collect_data_files(package)
 
 hiddenimports = [
     "pdfminer",
     "pdfminer.high_level",
-    "rapidocr_onnxruntime",
-] + collect_submodules("onnxruntime")
+    "anthropic",
+] + collect_submodules("rapidocr") + collect_submodules("onnxruntime") + collect_submodules("keyring.backends")
 
 a = Analysis(
     [str(ROOT / "gui_qt.py")],

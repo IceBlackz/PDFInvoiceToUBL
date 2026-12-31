@@ -2,18 +2,15 @@
 
 from __future__ import annotations
 
-from app_config import load_config
-from extractor import DEFAULT_MODEL, detect_gpu, list_llm_models, normalise_llm_config, recommend_model
+from extractor import detect_gpu
+from llm_providers import fetch_model_choices, is_cloud_provider
+from llm_settings import load_llm_settings
 
 
 def main() -> int:
     gpu = detect_gpu()
-    llm = normalise_llm_config(load_config().get("llm", {}))
-    try:
-        models = list_llm_models(llm)
-    except Exception:
-        models = []
-    recommended = recommend_model(models, gpu.get("vram_mb")) if models else DEFAULT_MODEL
+    llm = load_llm_settings()
+    choices = fetch_model_choices(llm, gpu.get("vram_mb"))
 
     if gpu["has_gpu"]:
         print(f"GPU: {gpu['gpu_name']}")
@@ -23,17 +20,16 @@ def main() -> int:
     else:
         print("GPU: not detected")
 
-    print(f"LLM server: {llm['label']} ({llm['base_url']})")
-    if models:
-        print(f"Models: {', '.join(models)}")
-    else:
-        print("Models: none found or server is not running")
-    print(f"Suggested model: {recommended or 'install qwen2.5:7b or ministral-3:3b'}")
-
-    if gpu.get("vram_mb", 0) >= 10000 and not recommended:
-        print("Tip: install a text model for invoice extraction, e.g. `ollama pull qwen2.5:7b`.")
-    elif gpu.get("vram_mb", 0) >= 10000 and not any("7b" in model.lower() or "9b" in model.lower() for model in models):
-        print("Tip: this GPU should comfortably try a 7B text model, e.g. `ollama pull qwen2.5:7b`.")
+    print(f"AI provider: {llm['label']} ({llm['base_url']})")
+    if choices.error:
+        print(f"Could not list models: {choices.error}")
+    if choices.models:
+        print(f"Models: {', '.join(choices.models)}")
+    if choices.recommended:
+        print(f"Suggested model: {choices.recommended}")
+    elif not is_cloud_provider(llm["provider"]):
+        suggestion = "qwen3.5:9b" if (gpu.get("vram_mb") or 0) >= 10000 else "qwen3.5:4b"
+        print(f"Suggested model: none installed. Try: ollama pull {suggestion}")
     return 0
 
 

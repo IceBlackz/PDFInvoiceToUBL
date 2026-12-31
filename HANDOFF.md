@@ -5,12 +5,19 @@ Living handoff for future AI/code sessions. Update this file incrementally: dele
 ## Project Shape
 
 - Goal: Windows desktop app that converts PDF/image invoices to reviewed invoice JSON and UBL-style XML.
-- Supported Python: 3.12 only for now. `rapidocr-onnxruntime` requires Python `<3.13`; do not move back to 3.14 unless OCR dependencies change.
+- Supported Python: 3.12 or newer, 3.14 by default. OCR uses `rapidocr` + `onnxruntime` (the old `rapidocr-onnxruntime` package blocked 3.13+).
 - Main app: `gui_qt.py` using PySide6. The old Tkinter/legacy `gui.py`, `main.py`, and `main_backup_noAI.py` were removed.
 - Shared UI/schema/config: `app_config.py`.
 - Current app version: keep `app_config.APP_VERSION`, `pyproject.toml`, and `RELEASE_NOTES.md` in sync.
-- Extraction/LLM/OCR/GPU: `extractor.py`.
+- Text extraction, OCR, prompt, JSON parsing, GPU detection: `extractor.py`.
+- Repairs of AI mistakes: `reconcile.py`. Only change a value when the invoice text or a printed total proves it; never hide a missing line. Made-up values and the second look: `evidence.py`.
+- `examples/` holds private real invoices: never commit them, or copy their contents into tests.
+- AI providers, model suggestions and prices, requests: `llm_providers.py`. Update `CLOUD_MODELS` and its check date when providers release models.
+- Provider settings and API keys: `llm_settings.py`, `secret_store.py`. Never write keys to the settings JSON.
+- AI settings window: `ai_settings_dialog.py`.
+- User data location: `app_paths.py`. Batch queue: `batch_store.py`. Set `INVOICE_AI_DATA_DIR` to test with separate data.
 - UBL writer: `ubl_builder.py`, using stdlib `xml.etree.ElementTree` rather than `lxml`.
+- Peppol rules: `peppol_checks.py` (kept apart so older training examples stay valid). Run `python tools/peppol_validate.py --samples` after every change to `ubl_builder.py`, and update its versions when Peppol releases new rules (spring and autumn).
 - Validation helpers: `invoice_checks.py`, `validate_invoice.py`, `audit_training.py`.
 - Tests: `tests/`, run with `python -m unittest discover -s tests`.
 - Setup: `setup_venv.ps1` creates a Python 3.12 `.venv` and installs `requirements.txt`.
@@ -22,7 +29,8 @@ Living handoff for future AI/code sessions. Update this file incrementally: dele
 - Error dialogs for technical failures should be selectable/copyable.
 - Model selection should favor text invoice extraction models and hide unsuitable `embed`, `embedding`, `vl`, `vision`, and `coder` models from the normal dropdown.
 - The AI model currently receives text only. PDF/image content is extracted locally with `pdfplumber` and RapidOCR, then sent as text. True multimodal PDF/page-image prompting is not implemented yet.
-- OCR default is RapidOCR on Python 3.12. EasyOCR is optional only, not a default dependency.
+- Cloud requests use a strict JSON schema derived from `FIELDS_SCHEMA`. Keep every field a required string: nullable fields exceed provider limits.
+- Ask for consent before invoice text leaves the network.
 - Do not add heavy dependencies unless they clearly improve the app.
 - Keep saved reviewed examples useful: corrected examples and first-try correct examples can both be training data.
 - Release notes are user-facing. Update `RELEASE_NOTES.md` for every version bump.
@@ -30,11 +38,9 @@ Living handoff for future AI/code sessions. Update this file incrementally: dele
 ## Recently Finished
 
 - Switched from Tkinter to PySide6 Qt as the active GUI.
-- Fixed AMD VRAM detection; RX 9070 XT now reports about 16 GB via registry `qwMemorySize`.
-- Reverted project default to Python 3.12 after `rapidocr-onnxruntime` blocked Python 3.14 clean installs.
 - Removed `lxml` dependency from active app and UBL generation.
 - Removed legacy GUI/app files.
-- Added configurable LLM providers: Ollama, LM Studio, vLLM, llama.cpp, LocalAI, and custom OpenAI-compatible.
+- Added Claude and Gemini, provider settings window, keychain storage, persistent batch queue.
 - Added copyable error dialogs for preview/extraction/server failures.
 - Added model filtering and better Ollama HTTP/empty-response diagnostics.
 - Restored PDF preview text boxes and drag/drop into fields/table cells.
@@ -46,13 +52,11 @@ Living handoff for future AI/code sessions. Update this file incrementally: dele
 - PDF text-box overlay alignment still needs real-world verification. High-DPI handling plus persistent Box X/Y calibration controls were added; re-check with `Voorbeeld_factuur_hills.pdf`.
 - Improve drag selection beyond single word/line fallback: multi-word region selection would be more ergonomic for addresses and references.
 - Consider true vision-model fallback later: render page images and send them to a multimodal model only when text/OCR confidence is poor. This needs a different request shape than current Ollama text `/api/generate`.
-- Improve model recommendations for installed text models. Current suggested model can still be too small; stronger defaults for 16 GB VRAM should prefer `qwen2.5:7b`, `qwen3:8b`, `qwen3.5:9b`, or similar text models.
 - Package/deployment guide is still rough and should be revisited after the Qt app stabilizes.
 
 ## Verification Commands
 
 ```powershell
-cd C:\Users\Falco\OneDrive\Projecten\Invoice_naar_UBL\VScode_Invoice_OCR_UBL
 .\.venv\Scripts\Activate.ps1
 python -m unittest discover -s tests
 python hardware_check.py

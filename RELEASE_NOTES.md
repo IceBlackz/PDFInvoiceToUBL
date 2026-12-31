@@ -1,5 +1,46 @@
 # Release Notes
 
+## 0.11.0 - Cloud AI
+
+### Added
+
+- Claude (Anthropic) and Gemini (Google) as AI providers, next to an updated ChatGPT (OpenAI).
+- AI settings window: provider, API key, connection test, and suggested models with an estimated cost per invoice.
+- Confirmation before invoice text is first sent to a cloud provider.
+- The batch queue is kept when the app closes.
+- Downloaded updates are checked against a published checksum.
+- Complete Dutch translation of the main screens.
+- Credit notes are exported as real UBL credit notes, with a reference to the original invoice.
+- New fields: buyer KvK number, Peppol IDs, reason for 0% VAT, original invoice, and direct debit mandate.
+- Checks for the Peppol and Dutch rules before export.
+- A check that numbers, dates and totals are really printed on the invoice, to catch values the AI made up.
+- A second look: when amounts do not add up or values are not on the invoice, the AI corrects its answer once.
+
+### Changed
+
+- Invoice text keeps its columns, so addresses and numbers next to each other are no longer mixed up.
+- Contradictions are repaired when the invoice itself proves the right value, such as line totals that include VAT.
+- Reviewed examples are also saved when the AI was right first time, and the supplier is recognised by its footer.
+- A missing buyer reference is a warning instead of an error.
+- API keys are stored in the operating system's credential store. A key in the old settings file is moved there.
+- Settings and reviewed examples are stored in your user profile, so installed versions keep them between sessions.
+- Newer text recognition (OCR) models.
+- Better suggestions for local models: the app no longer suggests a tiny model when a larger one fits.
+- The window stays responsive while it connects to a server.
+
+### Fixed
+
+- Exported UBL now passes the official Peppol BIS Billing 3.0 validation (rules version 3.1.0, mandatory from 22 February 2027). Earlier versions produced files that did not.
+- Line discounts were counted twice in the UBL.
+- Amounts such as "1,234.56" and "€ -12,50" were read incorrectly.
+- Long invoices were cut off.
+- Editing a field after generating UBL could save the old XML.
+- Switching invoices during extraction could put the result on the wrong invoice.
+- Large pages in the preview could not be scrolled.
+- Scrolling the form with the mouse wheel could change a dropdown value.
+- Line discounts were rounded too coarsely on high prices.
+- Line amounts from the invoice were overwritten by a calculation. They are now kept, and a mismatch is reported in Checks.
+
 ## 0.10.0 - Installers And Updates
 
 Released during development.

@@ -7,35 +7,14 @@ official Peppol Schematron validation.
 from __future__ import annotations
 
 import re
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Iterable
+
+from amounts import parse_decimal
 
 
 MONEY_QUANT = Decimal("0.01")
 TOLERANCE = Decimal("0.02")
-
-
-def _decimal(raw) -> Decimal:
-    if raw is None:
-        return Decimal("0")
-    text = str(raw).strip()
-    if not text or text == "null":
-        return Decimal("0")
-    negative = text.endswith("-") or text.startswith("-")
-    text = text.strip("-")
-    text = re.sub(r"[^\d,\.]", "", text)
-    if not text:
-        return Decimal("0")
-    if re.search(r",\d{1,4}$", text):
-        text = text.replace(".", "").replace(",", ".")
-    elif text.count(".") > 1:
-        parts = text.split(".")
-        text = "".join(parts[:-1]) + "." + parts[-1]
-    try:
-        value = Decimal(text)
-    except InvalidOperation:
-        return Decimal("0")
-    return -value if negative else value
 
 
 def _money(value: Decimal) -> Decimal:
@@ -67,9 +46,9 @@ def validate_invoice_data(data: dict) -> list[dict]:
 
     if _is_empty(data.get("buyer_ref")) and _is_empty(data.get("order_ref")):
         issues.append(_issue(
-            "error",
+            "warn",
             "missing-reference",
-            "Peppol requires either buyer_ref or order_ref.",
+            "No buyer or order reference. Peppol requires one, so NA will be exported.",
         ))
 
     for prefix in ("supplier", "buyer"):
@@ -93,32 +72,31 @@ def validate_invoice_data(data: dict) -> list[dict]:
         for index, item in enumerate(items, 1):
             if _is_empty(item.get("description")):
                 issues.append(_issue("error", "missing-line-description", f"Line {index} has no description."))
-            if _decimal(item.get("quantity")) <= 0:
-                issues.append(_issue("error", "bad-line-quantity", f"Line {index} quantity must be greater than zero."))
-            if _decimal(item.get("net_amount")) < 0:
-                issues.append(_issue("error", "bad-line-net", f"Line {index} net_amount must not be negative."))
+            if parse_decimal(item.get("quantity")) == 0:
+                issues.append(_issue("error", "bad-line-quantity", f"Line {index} has no quantity."))
 
-            qty = _decimal(item.get("quantity"))
-            unit_price = _decimal(item.get("unit_price"))
-            net = _decimal(item.get("net_amount"))
-            discount_pct = _decimal(item.get("discount_pct"))
+            # Returned goods and credit notes may print any of these as negative.
+            qty = abs(parse_decimal(item.get("quantity")))
+            unit_price = abs(parse_decimal(item.get("unit_price")))
+            net = abs(parse_decimal(item.get("net_amount")))
+            discount_pct = parse_decimal(item.get("discount_pct"))
             if qty > 0 and unit_price > 0 and discount_pct >= 0:
                 expected = unit_price * qty * (Decimal("1") - (discount_pct / Decimal("100")))
-                if discount_pct and abs(_money(expected) - _money(net)) > TOLERANCE:
+                if abs(_money(expected) - _money(net)) > TOLERANCE:
                     issues.append(_issue(
                         "warn",
                         "line-total-mismatch",
                         f"Line {index} net_amount {net} does not match unit_price*quantity-discount {expected:.2f}.",
                     ))
 
-    line_sum = sum((_decimal(item.get("net_amount")) for item in items), Decimal("0"))
-    subtotal = _decimal(data.get("subtotal"))
-    discount = _decimal(data.get("discount_amount"))
-    total_excl = _decimal(data.get("total_excl_vat"))
-    total_vat = _decimal(data.get("total_vat"))
-    total_incl = _decimal(data.get("total_incl_vat"))
-    payment_discount = _decimal(data.get("payment_discount"))
-    payable = _decimal(data.get("payable_amount") or data.get("total_incl_vat"))
+    line_sum = sum((parse_decimal(item.get("net_amount")) for item in items), Decimal("0"))
+    subtotal = parse_decimal(data.get("subtotal"))
+    discount = abs(parse_decimal(data.get("discount_amount")))
+    total_excl = parse_decimal(data.get("total_excl_vat"))
+    total_vat = parse_decimal(data.get("total_vat"))
+    total_incl = parse_decimal(data.get("total_incl_vat"))
+    payment_discount = abs(parse_decimal(data.get("payment_discount")))
+    payable = parse_decimal(data.get("payable_amount") or data.get("total_incl_vat"))
 
     if subtotal and abs(_money(line_sum) - _money(subtotal)) > TOLERANCE:
         already_discounted = abs(_money(line_sum) - _money(total_excl)) <= TOLERANCE
@@ -131,7 +109,7 @@ def validate_invoice_data(data: dict) -> list[dict]:
 
     if subtotal and discount and total_excl:
         expected_excl = subtotal - discount
-        already_discounted = abs(_money(line_sum) - _money(total_excl)) <= TOLERANCE
+        already_discounted = min(abs(line_sum - total_excl), abs(line_sum - discount - total_excl)) <= TOLERANCE
         if not already_discounted and abs(_money(expected_excl) - _money(total_excl)) > TOLERANCE:
             issues.append(_issue(
                 "error",
@@ -145,9 +123,9 @@ def validate_invoice_data(data: dict) -> list[dict]:
     else:
         tax_sum = Decimal("0")
         for index, tax_line in enumerate(tax_lines, 1):
-            rate = _decimal(tax_line.get("rate"))
-            base = _decimal(tax_line.get("base"))
-            amount = _decimal(tax_line.get("amount"))
+            rate = parse_decimal(tax_line.get("rate"))
+            base = parse_decimal(tax_line.get("base"))
+            amount = parse_decimal(tax_line.get("amount"))
             tax_sum += amount
             expected = base * rate / Decimal("100")
             if rate and abs(_money(expected) - _money(amount)) > TOLERANCE:

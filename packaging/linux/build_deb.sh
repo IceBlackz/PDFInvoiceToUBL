@@ -4,7 +4,7 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo_root"
 
-python_bin="${PYTHON:-python3.12}"
+python_bin="${PYTHON:-python3}"
 version="${APP_VERSION:-$("$python_bin" -c 'from app_config import APP_VERSION; print(APP_VERSION)')}"
 package="invoice-ai-ubl"
 arch="${DEB_ARCH:-amd64}"
@@ -52,9 +52,9 @@ Maintainer: IceBlackz <noreply@example.com>
 Installed-Size: $installed_size
 Depends: libc6, libgl1, libegl1, libxkbcommon-x11-0, libxcb-cursor0, libxcb-xinerama0
 Homepage: https://github.com/IceBlackz/PDFInvoiceToUBL
-Description: Offline PDF invoice extraction to UBL XML
- Invoice AI UBL converts PDF invoices into UBL-style XML with a local
- review workflow and local/server LLM correction support.
+Description: PDF invoice extraction to UBL XML
+ Invoice AI UBL converts PDF invoices into UBL-style XML with a review
+ workflow and a cloud or local AI model.
 EOF
 
 mkdir -p release

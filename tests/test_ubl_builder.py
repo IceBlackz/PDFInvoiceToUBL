@@ -1,6 +1,8 @@
 import unittest
 
-from ubl_builder import build_ubl
+from peppol_checks import validate_for_export
+from ubl_builder import build_ubl, ubl_to_string
+from ubl_samples import SAMPLES
 
 
 NS = {
@@ -69,12 +71,12 @@ class UblBuilderTest(unittest.TestCase):
         self.assertEqual(text(root, ".//cbc:DueDate"), "2026-03-12")
         self.assertEqual(text(root, ".//cbc:InvoiceTypeCode"), "380")
 
-    def test_line_discount_uses_net_price_and_line_allowance(self):
+    def test_line_discount_is_applied_once(self):
         root = build_ubl(self.base_invoice())
 
         self.assertEqual(
             text(root, ".//cac:InvoiceLine/cac:Price/cbc:PriceAmount"),
-            "9.00",
+            "10",
         )
         self.assertEqual(
             text(root, ".//cac:InvoiceLine/cac:AllowanceCharge/cbc:Amount"),
@@ -126,6 +128,62 @@ class UblBuilderTest(unittest.TestCase):
 
         self.assertIsNone(text(root, ".//cbc:BuyerReference"))
         self.assertEqual(text(root, ".//cac:OrderReference/cbc:ID"), "PO-123")
+
+
+class PeppolSamplesTest(unittest.TestCase):
+    """tools/peppol_validate.py --samples runs the same data through the official rules."""
+
+    def test_samples_have_no_export_errors(self):
+        for name, data in SAMPLES.items():
+            with self.subTest(name):
+                self.assertEqual([i for i in validate_for_export(data) if i["severity"] == "error"], [])
+
+    def test_line_amounts_add_up(self):
+        for name, data in SAMPLES.items():
+            with self.subTest(name):
+                root = build_ubl(data)
+                lines = root.findall("cac:InvoiceLine", NS) + root.findall("cac:CreditNoteLine", NS)
+                for line in lines:
+                    quantity = line.find("cbc:InvoicedQuantity", NS)
+                    quantity = line.find("cbc:CreditedQuantity", NS) if quantity is None else quantity
+                    expected = float(quantity.text) * float(text(line, "cac:Price/cbc:PriceAmount"))
+                    expected -= float(text(line, "cac:AllowanceCharge/cbc:Amount") or 0)
+                    self.assertAlmostEqual(expected, float(text(line, "cbc:LineExtensionAmount")), delta=0.02)
+
+    def test_credit_note_document(self):
+        root = build_ubl(SAMPLES["credit_note_printed_negative"])
+        xml = ubl_to_string(root)
+
+        self.assertIn('<CreditNote xmlns="urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2"', xml)
+        self.assertEqual(text(root, "cbc:CreditNoteTypeCode"), "381")
+        self.assertEqual(text(root, "cac:BillingReference/cac:InvoiceDocumentReference/cbc:ID"), "2026-0001")
+        self.assertEqual(text(root, "cac:CreditNoteLine/cbc:CreditedQuantity"), "1")
+        self.assertEqual(text(root, "cac:LegalMonetaryTotal/cbc:PayableAmount"), "121.00")
+        self.assertIn("<Invoice xmlns=", ubl_to_string(build_ubl(SAMPLES["standard"])))
+
+    def test_peppol_address_is_derived_or_entered(self):
+        path = "cac:AccountingCustomerParty/cac:Party/cbc:EndpointID"
+        for extra, expected in (
+            ({}, ("0106", "87654321")),
+            ({"buyer_kvk": ""}, ("9944", "NL987654321B01")),
+            ({"buyer_endpoint": "0190:00000001234567890000"}, ("0190", "00000001234567890000")),
+        ):
+            element = build_ubl({**SAMPLES["standard"], **extra}).find(path, NS)
+            self.assertEqual((element.get("schemeID"), element.text), expected)
+
+    def test_reason_for_zero_vat_only_in_the_breakdown(self):
+        zero = build_ubl(SAMPLES["zero_rate"])
+        reverse = build_ubl(SAMPLES["reverse_charge_domestic"])
+
+        self.assertIsNone(text(zero, ".//cbc:TaxExemptionReason"))
+        self.assertEqual(text(reverse, "cac:TaxTotal//cbc:TaxExemptionReasonCode"), "VATEX-EU-AE")
+        self.assertIsNone(text(reverse, "cac:InvoiceLine//cbc:TaxExemptionReasonCode"))
+
+    def test_stated_amounts_are_never_changed_to_make_them_fit(self):
+        data = {**SAMPLES["standard"], "total_excl_vat": "450.00"}
+
+        self.assertEqual(text(build_ubl(data), "cac:LegalMonetaryTotal/cbc:TaxExclusiveAmount"), "450.00")
+        self.assertIn("line-sum-mismatch", {issue["code"] for issue in validate_for_export(data)})
 
 
 if __name__ == "__main__":

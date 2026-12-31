@@ -43,8 +43,7 @@ class AuditTrainingTest(unittest.TestCase):
             "correct_output": valid_invoice(),
         }
         bad_invoice = valid_invoice()
-        bad_invoice["buyer_ref"] = None
-        bad_invoice["order_ref"] = None
+        bad_invoice["invoice_id"] = None
         bad = {
             "supplier": "Supplier BV",
             "text_snippet": "bad invoice text",

@@ -40,7 +40,7 @@ class InvoiceChecksTest(unittest.TestCase):
 
         self.assertEqual([i for i in issues if i["severity"] == "error"], [])
 
-    def test_missing_reference_is_error(self):
+    def test_missing_reference_is_reported(self):
         data = self.valid_invoice()
         data["buyer_ref"] = None
         data["order_ref"] = None
@@ -57,6 +57,13 @@ class InvoiceChecksTest(unittest.TestCase):
 
         self.assertIn("tax-line-mismatch", {i["code"] for i in issues})
         self.assertIn("tax-total-mismatch", {i["code"] for i in issues})
+
+    def test_flags_wrong_quantity_without_discount(self):
+        issues = validate_invoice_data({
+            "line_items": [{"description": "Book", "quantity": "1", "unit_price": "25.00", "net_amount": "100.00"}],
+        })
+
+        self.assertIn("line-total-mismatch", {issue["code"] for issue in issues})
 
 
 if __name__ == "__main__":

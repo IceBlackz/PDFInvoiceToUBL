@@ -1,109 +1,95 @@
 """
-extractor.py  –  Invoice field extraction using a local LLM
+extractor.py  –  Invoice field extraction with a cloud or local LLM
 
 How it works:
   1. Extract raw text from PDF or image (pdfplumber / RapidOCR)
   2. Load any saved correction examples for this supplier
   3. Build a prompt with those examples + the new invoice text
-  4. Send to local LLM (llama-cpp-python) → get structured JSON back
-  5. Convert JSON → UBL XML
+  4. Send it to the configured provider (llm_providers.py) → structured JSON
+  5. The reviewed JSON is converted to UBL XML by ubl_builder.py
 
 The 'training' is just saving correction examples to corrections.json.
-No GPU, no cloud, no retraining ever needed.
 """
 
+from functools import lru_cache
+from hashlib import sha256
 import json
 import os
-import re
-import sys
 from pathlib import Path
-from datetime import date
-from hashlib import sha256
-from urllib.parse import urljoin
+import re
+import tempfile
 
-DEFAULT_MODEL = "ministral-3:3b"
-
-# ── Input sanitisation helpers ────────────────────────────────────────────────
-
-def normalise_date(raw) -> str:
-    """Convert any common date format to YYYY-MM-DD."""
-    import re
-    if not raw or str(raw).strip() in ("", "null"):
-        return ""
-    s = str(raw).strip()
-    if re.match(r"^\d{4}-\d{2}-\d{2}$", s):
-        return s
-    m = re.match(r"^(\d{1,2})[./\-](\d{1,2})[./\-](\d{4})$", s)
-    if m:
-        d, mo, y = m.groups()
-        return f"{y}-{mo.zfill(2)}-{d.zfill(2)}"
-    m = re.match(r"^(\d{1,2})[./\-](\d{1,2})[./\-](\d{2})$", s)
-    if m:
-        d, mo, y = m.groups()
-        return f"20{y}-{mo.zfill(2)}-{d.zfill(2)}"
-    return s
-
-
-def sanitise_amount(raw) -> str:
-    """Strip %, currency symbols; normalise decimal separator."""
-    import re
-    if not raw or str(raw).strip() in ("", "null"):
-        return ""
-    s = str(raw).strip()
-    s = re.sub(r"[€$£%\s]", "", s)
-    if re.search(r",\d{2}$", s):
-        s = s.replace(".", "").replace(",", ".")
-    s = re.sub(r"[^\d.]", "", s)
-    return s
-
-
-def sanitise_pct(raw) -> str:
-    """Extract percentage from '5.00-%' → '5.00'."""
-    import re
-    if not raw or str(raw).strip() in ("", "null"):
-        return ""
-    s = re.sub(r"[^0-9.,]", "", str(raw))
-    return s.replace(",", ".")
+from app_paths import data_file, save_json
+from evidence import extraction_problems
+from llm_providers import normalise_llm_config, run_llm, supports_schema
+from reconcile import reconcile
 
 
 # ── Text extraction ───────────────────────────────────────────────────────────
 
+def _remove_leader_dots(line: str) -> str:
+    """Clean lines where dot leaders run through the text: ".J..u.l. .3.1" → "Jul 31"."""
+    if line.count(".") < 12 or line.count(".") * 3 < len(line.replace(" ", "")):
+        return line
+    line = re.sub(r"\.{4,}", "    ", line)
+    return re.sub(r"(?<!\d)\.|\.(?!\d\d(?![.\d]))", "", line)
+
+
+def _tidy_layout(text: str) -> str:
+    """Keep columns apart, but without the full width of the page."""
+    lines = [line.rstrip() for line in text.splitlines() if line.strip()]
+    margin = min((len(line) - len(line.lstrip()) for line in lines), default=0)
+    tidy = []
+    for line in lines:
+        indent = (len(line) - len(line.lstrip()) - margin) // 3
+        tidy.append(" " * indent + re.sub(r" {4,}", "    ", _remove_leader_dots(line.strip())))
+    return "\n".join(tidy)
+
+
 def extract_text_digital(pdf_path: str) -> str:
-    """Fast extraction for PDFs with selectable text."""
+    """Selectable text with its layout, so that columns next to each other stay apart."""
     import pdfplumber
     pages = []
     with pdfplumber.open(pdf_path) as pdf:
         for page in pdf.pages:
-            t = page.extract_text()
-            if t:
-                pages.append(t)
+            t = page.extract_text(layout=True, x_tolerance_ratio=0.15)
+            if t and t.strip():
+                pages.append(_tidy_layout(t))
     return "\n\n".join(pages)
 
 
+def _text_only_in_ocr(digital_text: str, ocr_text: str) -> list[str]:
+    """OCR lines whose content is not in the selectable text, such as text in a logo."""
+    def compact(text: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", text.lower())
+
+    known = compact(digital_text)
+    words = {compact(word) for word in digital_text.split()}
+    extra = []
+    for line in ocr_text.splitlines():
+        parts = [compact(word) for word in line.split()]
+        unknown = [part for part in parts if part and part not in words]
+        if len(compact(line)) > 3 and compact(line) not in known and len(unknown) * 2 > len(parts):
+            extra.append(line)
+    return extra
+
+
+@lru_cache(maxsize=1)
+def _ocr_engine():
+    from rapidocr import RapidOCR
+
+    return RapidOCR(params={"Global.log_level": "warning"})
+
+
 def extract_text_ocr(image_path: str) -> str:
-    """
-    OCR for scanned PDFs and photos.
-    Uses RapidOCR – lightweight (~10 MB), runs on CPU, works on Android.
-    Install: pip install rapidocr-onnxruntime
-    """
-    try:
-        from rapidocr_onnxruntime import RapidOCR
-        ocr = RapidOCR()
-        result, _ = ocr(image_path)
-        if result:
-            return "\n".join([line[1] for line in result])
-        return ""
-    except ImportError:
-        # Fallback to EasyOCR if RapidOCR not installed
-        import easyocr
-        reader = easyocr.Reader(["nl", "en"], gpu=False)
-        return "\n".join(reader.readtext(image_path, detail=0, paragraph=True))
+    """OCR for scanned PDFs and photos. RapidOCR runs on CPU and ships its models."""
+    result = _ocr_engine()(image_path)
+    return "\n".join(result.txts or ())
 
 
 def pdf_to_images(pdf_path: str, dpi: int = 200) -> list:
     """Render each PDF page to a PIL Image using pypdfium2 (already installed)."""
     import pypdfium2 as pdfium
-    from PIL import Image
     doc = pdfium.PdfDocument(pdf_path)
     images = []
     scale = dpi / 72  # pypdfium2 uses 72 dpi base
@@ -127,7 +113,6 @@ def extract_text(path: str) -> str:
     if suffix == ".pdf":
         # Layer 1: pdfplumber for selectable text
         try:
-            import pdfplumber
             digital_text = extract_text_digital(path)
             print(f"  → pdfplumber extracted {len(digital_text)} chars")
         except Exception as e:
@@ -139,7 +124,6 @@ def extract_text(path: str) -> str:
             print(f"  → OCR on {len(images)} page(s)...")
             ocr_parts = []
             for img in images:
-                import tempfile, os
                 # Write then close before passing to OCR (avoids Windows file locking)
                 tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
                 tmp_path = tmp.name
@@ -158,12 +142,7 @@ def extract_text(path: str) -> str:
         # Merge: start with digital (more accurate layout), append OCR lines
         # that contain content not already present in the digital text
         if digital_text and ocr_text:
-            digital_lines = set(l.strip() for l in digital_text.splitlines() if l.strip())
-            extra_lines = [
-                l for l in ocr_text.splitlines()
-                if l.strip() and l.strip() not in digital_lines
-                and len(l.strip()) > 3  # skip tiny fragments
-            ]
+            extra_lines = _text_only_in_ocr(digital_text, ocr_text)
             merged = digital_text
             if extra_lines:
                 merged += "\n\n--- Additional text from OCR ---\n" + "\n".join(extra_lines)
@@ -180,13 +159,23 @@ def extract_text(path: str) -> str:
 
 # ── Correction store ──────────────────────────────────────────────────────────
 
-CORRECTIONS_FILE = Path(__file__).parent / "corrections.json"
+CORRECTIONS_FILE = data_file("corrections.json")
+
 
 def load_corrections() -> list:
     """Load all saved correction examples."""
-    if CORRECTIONS_FILE.exists():
+    try:
         return json.loads(CORRECTIONS_FILE.read_text(encoding="utf-8"))
-    return []
+    except FileNotFoundError:
+        return []
+    except json.JSONDecodeError:
+        # Set a damaged file aside instead of overwriting it with the next save.
+        CORRECTIONS_FILE.replace(CORRECTIONS_FILE.with_suffix(".damaged.json"))
+        return []
+
+
+def save_corrections(corrections: list) -> None:
+    save_json(CORRECTIONS_FILE, corrections)
 
 
 def save_correction(raw_text: str, extracted: dict, corrected: dict):
@@ -194,15 +183,13 @@ def save_correction(raw_text: str, extracted: dict, corrected: dict):
     Save one correction example.
     'extracted' = what the AI got (may have errors)
     'corrected' = what the user fixed it to
-    Only saves fields that were actually changed.
+    Also records which fields were changed.
     """
     corrections = load_corrections()
 
     # Detect which fields were changed
     changes = {k: v for k, v in corrected.items() if corrected.get(k) != extracted.get(k)}
-    if not changes:
-        print("  No changes detected, nothing saved.")
-        return
+    # An invoice that was right first time is a good example too, so save it as well.
 
     # Identify supplier so we can use their examples as priority
     supplier = corrected.get("supplier_name") or extracted.get("supplier_name") or "unknown"
@@ -231,10 +218,7 @@ def save_correction(raw_text: str, extracted: dict, corrected: dict):
             and existing.get("correct_output") == corrected
         ):
             existing["fingerprint"] = fingerprint
-            CORRECTIONS_FILE.write_text(
-                json.dumps(corrections, ensure_ascii=False, indent=2),
-                encoding="utf-8"
-            )
+            save_corrections(corrections)
             print("  Training example already exists, fingerprint added.")
             return
 
@@ -246,13 +230,13 @@ def save_correction(raw_text: str, extracted: dict, corrected: dict):
         "fingerprint": fingerprint,
     }
     corrections.append(entry)
-    CORRECTIONS_FILE.write_text(
-        json.dumps(corrections, ensure_ascii=False, indent=2),
-        encoding="utf-8"
-    )
+    save_corrections(corrections)
     print(f"  Saved correction for supplier '{supplier}' "
           f"(fields: {', '.join(changes.keys())})")
     print(f"  Total examples in store: {len(corrections)}")
+
+
+COMMON_NAME_WORDS = {"nederland", "netherlands", "belgium", "holland", "group", "groep", "products", "services", "limited"}
 
 
 def get_relevant_examples(raw_text: str, max_examples: int = 3) -> list:
@@ -264,7 +248,7 @@ def get_relevant_examples(raw_text: str, max_examples: int = 3) -> list:
     if not corrections:
         return []
 
-    searchable_text = raw_text[:2000].lower()
+    searchable_text = raw_text.lower()  # The supplier is often only in the footer.
 
     # Score supplier matches across the visible header/body, then prefer recent
     # examples. Deduplicate exact old entries so repeated saves do not dominate.
@@ -289,7 +273,7 @@ def get_relevant_examples(raw_text: str, max_examples: int = 3) -> list:
         supplier = str(c.get("supplier", "")).lower()
         if supplier and supplier in searchable_text:
             score += 2
-        elif supplier and any(token in searchable_text for token in supplier.split() if len(token) >= 5):
+        elif supplier and any(token in searchable_text for token in supplier.split() if len(token) >= 5 and token not in COMMON_NAME_WORDS):
             score += 0.75
         scored.append((score, c))
 
@@ -299,64 +283,6 @@ def get_relevant_examples(raw_text: str, max_examples: int = 3) -> list:
 
 
 # ── GPU detection ─────────────────────────────────────────────────────────────
-MODEL_RECOMMENDATIONS = [
-    (14000, ("qwen3.5:9b", "qwen3:14b", "qwen2.5:14b", "qwen2.5:7b", "qwen3:8b", "qwen2:7b", "mistral:7b", "ministral-3:3b")),
-    (10000, ("qwen3.5:9b", "qwen3:8b", "qwen2.5:7b", "qwen2:7b", "mistral:7b", "ministral-3:3b")),
-    (6000, ("ministral-3:3b", "qwen2.5:3b", "qwen3:4b", "qwen2:3b", "mistral:7b")),
-    (0, ("qwen2.5:0.5b", "qwen3:0.6b", "qwen2:0.5b", "ministral-3:3b")),
-]
-
-MODEL_EXCLUDE_PATTERNS = ("embed", "embedding", "vl", "vision", "coder")
-
-LLM_PROVIDER_PRESETS = {
-    "openai": {
-        "label": "OpenAI API",
-        "base_url": "https://api.openai.com/v1",
-        "api_kind": "openai_responses",
-        "api_key": "",
-        "api_key_env": "OPENAI_API_KEY",
-        "default_model": "gpt-5.4-mini",
-    },
-    "ollama": {
-        "label": "Ollama",
-        "base_url": "http://localhost:11434",
-        "api_kind": "ollama",
-        "api_key": "",
-    },
-    "lm_studio": {
-        "label": "LM Studio",
-        "base_url": "http://localhost:1234/v1",
-        "api_kind": "openai_compat",
-        "api_key": "lm-studio",
-    },
-    "vllm": {
-        "label": "vLLM",
-        "base_url": "http://localhost:8000/v1",
-        "api_kind": "openai_compat",
-        "api_key": "",
-    },
-    "llama_cpp": {
-        "label": "llama.cpp",
-        "base_url": "http://localhost:8080/v1",
-        "api_kind": "openai_compat",
-        "api_key": "",
-    },
-    "localai": {
-        "label": "LocalAI",
-        "base_url": "http://localhost:8080/v1",
-        "api_kind": "openai_compat",
-        "api_key": "",
-    },
-    "custom_openai": {
-        "label": "Custom OpenAI-compatible",
-        "base_url": "http://localhost:8000/v1",
-        "api_kind": "openai_compat",
-        "api_key": "",
-    },
-}
-DEFAULT_LLM_PROVIDER = "ollama"
-
-
 def _format_vram(mb):
     if not mb:
         return "?"
@@ -376,42 +302,6 @@ def _vendor_from_name(name: str) -> str:
     return "unknown"
 
 
-def _normalise_model_name(name: str) -> str:
-    return re.sub(r"\s+", "", str(name or "").lower())
-
-
-def _is_invoice_text_model(name: str) -> bool:
-    model = _normalise_model_name(name)
-    return not any(pattern in model for pattern in MODEL_EXCLUDE_PATTERNS)
-
-
-def filter_invoice_text_models(models: list[str]) -> list[str]:
-    """Return models suitable for text-only invoice extraction."""
-    return [model for model in models if _is_invoice_text_model(model)]
-
-
-def recommend_model(models: list[str], vram_mb) -> str | None:
-    """Pick the best installed text model for the available VRAM."""
-    if not models:
-        return None
-
-    text_models = filter_invoice_text_models(models)
-    if not text_models:
-        return None
-
-    normalised = [(_normalise_model_name(model), model) for model in text_models]
-    vram = int(vram_mb or 0)
-    for minimum_mb, preferred_patterns in MODEL_RECOMMENDATIONS:
-        if vram < minimum_mb:
-            continue
-        for pattern in preferred_patterns:
-            pattern_norm = _normalise_model_name(pattern)
-            for model_norm, original in normalised:
-                if pattern_norm in model_norm:
-                    return original
-    return text_models[0]
-
-
 def _gpu_info(name, vendor, vram_mb, source, has_gpu=True) -> dict:
     return {
         "has_gpu": has_gpu,
@@ -420,7 +310,6 @@ def _gpu_info(name, vendor, vram_mb, source, has_gpu=True) -> dict:
         "vram": _format_vram(vram_mb),
         "vram_mb": vram_mb,
         "vram_source": source,
-        "num_layers": 999 if has_gpu else 0,
     }
 
 
@@ -523,11 +412,10 @@ $items | ConvertTo-Json -Compress
 
 def detect_gpu() -> dict:
     """
-    Detect available GPU and return info for Ollama num_gpu setting.
-    Returns dict with keys: has_gpu, gpu_name, vendor, vram, vram_mb,
-    vram_source, num_layers.
+    Detect the GPU, used to suggest a local model that fits its memory.
+    Returns dict with keys: has_gpu, gpu_name, vendor, vram, vram_mb, vram_source.
     """
-    import subprocess, re
+    import subprocess
 
     # Try nvidia-smi first
     try:
@@ -547,7 +435,7 @@ def detect_gpu() -> dict:
             except ValueError:
                 vram_mb_int = None
             return _gpu_info(name, "nvidia", vram_mb_int, "nvidia-smi")
-    except (FileNotFoundError, Exception):
+    except Exception:
         pass
 
     # Prefer Windows registry over CIM. CIM/AdapterRAM often caps modern AMD
@@ -556,7 +444,7 @@ def detect_gpu() -> dict:
         registry_gpu = _detect_windows_gpu_registry()
         if registry_gpu:
             return registry_gpu
-    except (FileNotFoundError, Exception):
+    except Exception:
         pass
 
     # Try AMD rocm-smi
@@ -566,11 +454,10 @@ def detect_gpu() -> dict:
             capture_output=True, text=True, timeout=5
         )
         if result.returncode == 0 and "GPU" in result.stdout:
-            import re as _re
-            name_m = _re.search(r"Card Series:\s+(.+)", result.stdout)
+            name_m = re.search(r"Card Series:\s+(.+)", result.stdout)
             name   = name_m.group(1).strip() if name_m else "AMD GPU"
             return _gpu_info(name, "amd", None, "rocm-smi")
-    except (FileNotFoundError, Exception):
+    except Exception:
         pass
 
     # PowerShell CIM query — returns full 64-bit VRAM, works on Windows for any GPU vendor
@@ -599,7 +486,7 @@ def detect_gpu() -> dict:
                           "intel"  if "intel"  in name.lower() else
                           "nvidia" if "nvidia" in name.lower() else "unknown")
                 return _gpu_info(name, vendor, vram_mb, "cim.AdapterRAM")
-    except (FileNotFoundError, Exception):
+    except Exception:
         pass
 
     return _gpu_info(None, None, None, None, has_gpu=False)
@@ -608,12 +495,12 @@ def detect_gpu() -> dict:
 
 FIELDS_SCHEMA = """
 {
-  "invoice_id":         "invoice number",
-  "invoice_type_code":  "PEPPOL type: 380=commercial invoice, 381=credit note, 384=corrected invoice",
-  "issue_date":         "issue date YYYY-MM-DD",
+  "invoice_id":         "invoice number (factuurnummer), not the customer or debtor number",
+  "invoice_type_code":  "PEPPOL type: 380=commercial invoice, 381=credit note",
+  "issue_date":         "invoice date YYYY-MM-DD, not the start of the billing period",
   "due_date":           "payment due date YYYY-MM-DD",
   "order_date":         "date the order was placed YYYY-MM-DD (if present)",
-  "delivery_date":      "actual delivery date YYYY-MM-DD (if present)",
+  "delivery_date":      "actual delivery date YYYY-MM-DD (if present), not a payment date",
   "currency":           "3-letter ISO currency code e.g. EUR",
   "supplier_name":      "full legal name of the seller",
   "supplier_vat":       "seller VAT number",
@@ -624,8 +511,9 @@ FIELDS_SCHEMA = """
   "supplier_postcode":  "seller postal code",
   "supplier_city":      "seller city",
   "supplier_country":   "seller 2-letter ISO country code e.g. NL",
-  "buyer_name":         "full name of the buyer",
+  "buyer_name":         "company name of the buyer; a contact person only if there is no company",
   "buyer_vat":          "buyer VAT number",
+  "buyer_kvk":          "buyer KvK/chamber of commerce number",
   "buyer_ref":          "buyer internal reference or cost centre",
   "buyer_address":      "buyer street + house number",
   "buyer_postcode":     "buyer postal code",
@@ -635,10 +523,12 @@ FIELDS_SCHEMA = """
   "delivery_ref":       "delivery note or despatch advice number",
   "contract_ref":       "contract or framework agreement number",
   "payment_terms":      "payment terms as text e.g. '30 dagen netto' or '2% 10 days net 30'",
-  "payment_means":      "49=direct debit, 30=credit transfer, 42=bank account",
+  "preceding_invoice_ref": "credit notes only: number of the original invoice being credited",
+  "payment_means":      "30=bank transfer, 58=SEPA credit transfer, 48=bank card, 49=direct debit, 59=SEPA direct debit",
+  "mandate_ref":        "direct debit mandate reference (machtigingskenmerk), if present",
   "subtotal":           "sum of line amounts before invoice-level discounts, decimal",
   "discount_amount":    "total invoice-level discount, decimal (0 if none)",
-  "total_excl_vat":     "total after discounts before VAT, decimal",
+  "total_excl_vat":     "total after all discounts before VAT, decimal: the amount VAT is calculated on",
   "tax_lines": [
     {
       "rate":   "VAT percentage as decimal e.g. 21.00",
@@ -646,29 +536,71 @@ FIELDS_SCHEMA = """
       "amount": "VAT amount at this rate, decimal"
     }
   ],
+  "zero_vat_reason":    "only if 0% VAT is charged: AE=reverse charge (btw verlegd), K=intra-community supply of goods, G=export outside the EU, E=exempt (vrijgesteld), Z=zero rate",
   "total_vat":          "sum of all VAT amounts, decimal",
   "total_incl_vat":     "total including all VAT, decimal",
-  "payable_amount":     "final amount payable after payment discount, decimal",
+  "payable_amount":     "final amount payable after payment discount, decimal; 0 if the invoice is already paid (betaald)",
   "payment_discount":   "early payment discount amount if applicable, decimal",
   "line_items": [
     {
       "id":           "article/product number",
       "description":  "product description",
-      "quantity":     "quantity ordered",
+      "quantity":     "quantity invoiced, a number without unit",
       "unit":         "unit of measure e.g. EA, KG, L, PCE",
-      "unit_price":   "gross price per unit before discounts, decimal",
+      "unit_price":   "price per unit before discount, excluding VAT, decimal; null if not printed, never the VAT amount",
       "discount_pct": "line discount percentage e.g. 5.00",
-      "net_amount":   "final line total after discounts, decimal",
+      "net_amount":   "line total for the whole quantity after discount, excluding VAT, decimal",
       "vat_rate":     "VAT rate for this line e.g. 21"
     }
   ]
 }
 """
 
-def build_prompt(raw_text: str) -> str:
+def _strict_schema(shape):
+    """Turn the example shape above into a strict JSON schema.
+
+    Every value is a required string, empty when unknown: nullable fields would
+    exceed the union-type limit of some providers.
+    """
+    if isinstance(shape, dict):
+        return {
+            "type": "object",
+            "properties": {key: _strict_schema(value) for key, value in shape.items()},
+            "required": list(shape),
+            "additionalProperties": False,
+        }
+    if isinstance(shape, list):
+        return {"type": "array", "items": _strict_schema(shape[0])}
+    return {"type": "string", "description": shape}
+
+
+INVOICE_JSON_SCHEMA = _strict_schema(json.loads(FIELDS_SCHEMA))
+
+
+def _blank_to_none(value):
+    if isinstance(value, dict):
+        return {key: _blank_to_none(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_blank_to_none(item) for item in value]
+    return None if isinstance(value, str) and not value.strip() else value
+
+
+def _example_output(output, structured: bool):
+    """Write missing example values the way the prompt asks for them."""
+    if not structured:
+        return output
+    if isinstance(output, dict):
+        return {key: _example_output(value, structured) for key, value in output.items()}
+    if isinstance(output, list):
+        return [_example_output(value, structured) for value in output]
+    return "" if output is None else output
+
+
+def build_prompt(raw_text: str, structured: bool = False) -> str:
     """
     Build the extraction prompt with any relevant correction examples
-    injected as few-shot demonstrations.
+    injected as few-shot demonstrations. "structured" is for providers that
+    enforce INVOICE_JSON_SCHEMA, where a missing value is an empty string.
     """
     examples = get_relevant_examples(raw_text)
 
@@ -676,10 +608,15 @@ def build_prompt(raw_text: str) -> str:
         "You are an invoice data extraction expert. "
         "Extract all fields from the invoice text below and return ONLY valid JSON. "
         "No explanation, no markdown code fences, no extra text. Just the JSON object.\n"
-        "Use null for any field you cannot find.\n"
+        f"Use {'an empty string' if structured else 'null'} for any field you cannot find. Never guess.\n"
         "For amounts: always use dot as decimal separator (e.g. 183.24).\n"
         "For dates: always use YYYY-MM-DD format.\n"
         "For tax_lines: create one entry per VAT rate found (e.g. separate entries for 9% and 21%).\n"
+        "Shipping, surcharges and other costs on the invoice are line_items too.\n"
+        "The supplier sends the invoice and receives the money: the IBAN, KvK number and payment details are the supplier's.\n"
+        "The buyer is the addressee (factuuradres). 'Uw BTW-nummer' or 'Your VAT number' is the buyer's.\n"
+        "Text next to each other with wide spaces is in separate columns: do not mix addresses of different columns.\n"
+        "If a later page repeats the same lines in more detail, list them only once.\n"
         "The invoice may be in Dutch, German, French, or English.\n"
         "Do NOT wrap your response in ```json``` or any other markdown.\n"
     )
@@ -690,7 +627,7 @@ def build_prompt(raw_text: str) -> str:
         for i, ex in enumerate(examples, 1):
             few_shot += f"\n--- Example {i} ---\n"
             few_shot += f"Invoice text snippet:\n{ex['text_snippet']}\n\n"
-            few_shot += f"Correct output:\n{json.dumps(ex['correct_output'], ensure_ascii=False, indent=2)}\n"
+            few_shot += f"Correct output:\n{json.dumps(_example_output(ex['correct_output'], structured), ensure_ascii=False, indent=2)}\n"
         few_shot += "\n--- Now extract the following invoice using the same approach ---\n"
 
     schema_instruction = f"\nReturn a JSON object with exactly these fields:\n{FIELDS_SCHEMA}\n"
@@ -699,225 +636,19 @@ def build_prompt(raw_text: str) -> str:
     return system + schema_instruction + few_shot + invoice_block
 
 
-# ── LLM runner ────────────────────────────────────────────────────────────────
-
-def _normalise_base_url(base_url: str, api_kind: str) -> str:
-    base = (base_url or "").strip().rstrip("/")
-    if not base:
-        base = LLM_PROVIDER_PRESETS[DEFAULT_LLM_PROVIDER]["base_url"]
-    if api_kind in {"openai_compat", "openai_responses"} and not base.endswith("/v1"):
-        base += "/v1"
-    return base
-
-
-def normalise_llm_config(config: dict | None = None, model: str | None = None) -> dict:
-    """Return a complete provider config for LLM calls."""
-    raw = dict(config or {})
-    provider = raw.get("provider") or raw.get("provider_id") or DEFAULT_LLM_PROVIDER
-    preset = LLM_PROVIDER_PRESETS.get(provider, LLM_PROVIDER_PRESETS[DEFAULT_LLM_PROVIDER])
-    api_kind = raw.get("api_kind") or preset["api_kind"]
-    api_key = raw.get("api_key")
-    if api_key is None and preset.get("api_key_env"):
-        api_key = os.environ.get(preset["api_key_env"], "")
-    if api_key is None:
-        api_key = preset.get("api_key", "")
-    default_model = preset.get("default_model") or DEFAULT_MODEL
-    out = {
-        "provider": provider,
-        "label": raw.get("label") or preset["label"],
-        "api_kind": api_kind,
-        "base_url": _normalise_base_url(raw.get("base_url") or preset["base_url"], api_kind),
-        "api_key": api_key,
-        "api_key_env": preset.get("api_key_env", ""),
-        "model": (model or raw.get("model") or default_model).strip() or default_model,
-    }
-    return out
-
-
-def _request_json(url: str, payload: dict | None = None, api_key: str = "", timeout: int = 30) -> dict:
-    import urllib.error
-    import urllib.request
-
-    data = None if payload is None else json.dumps(payload).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    req = urllib.request.Request(url, data=data, headers=headers, method="GET" if payload is None else "POST")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
-        detail = raw.strip()
-        try:
-            parsed = json.loads(detail)
-            detail = parsed.get("error") or parsed.get("message") or detail
-        except json.JSONDecodeError:
-            pass
-        raise RuntimeError(f"{url} returned HTTP {exc.code} {exc.reason}: {detail}") from exc
-
-
-def list_llm_models(config: dict | None = None) -> list[str]:
-    """List models from Ollama or OpenAI-compatible servers."""
-    llm = normalise_llm_config(config)
-    if llm["api_kind"] == "ollama":
-        payload = _request_json(urljoin(llm["base_url"] + "/", "api/tags"), timeout=5)
-        return [model["name"] for model in payload.get("models", []) if model.get("name")]
-
-    if llm["api_kind"] == "openai_responses" and not llm["api_key"]:
-        raise RuntimeError(
-            f"{llm['label']} needs an API key. Enter one in the API key field or set "
-            f"{llm.get('api_key_env') or 'OPENAI_API_KEY'}."
-        )
-
-    payload = _request_json(urljoin(llm["base_url"] + "/", "models"), api_key=llm["api_key"], timeout=5)
-    models = payload.get("data") or payload.get("models") or []
-    names = []
-    for model in models:
-        if isinstance(model, dict):
-            names.append(model.get("id") or model.get("name"))
-        else:
-            names.append(str(model))
-    return [name for name in names if name]
-
-
-def _run_ollama(prompt: str, llm: dict) -> str:
-    print(f"  Sending to Ollama ({llm['model']}) at {llm['base_url']}...")
-    gpu = detect_gpu()
-    if gpu["has_gpu"]:
-        print(f"  GPU detected: {gpu['gpu_name']} — using {gpu['num_layers']} GPU layers")
-    else:
-        print("  No GPU detected — running on CPU")
-
-    options = {
-        "temperature": 0.0,
-        "num_predict": 2048,
-    }
-    if gpu["has_gpu"]:
-        options["num_gpu"] = 999   # 999 = offload all layers to GPU
-
-    result = _request_json(
-        urljoin(llm["base_url"] + "/", "api/generate"),
-        {
-        "model":   llm["model"],
-        "prompt":  prompt,
-        "stream":  False,
-        "think":   False,
-        "options": options,
-        },
-        timeout=300,
+def build_review_prompt(prompt: str, answer: dict, problems: list[str]) -> str:
+    """Ask for a corrected answer, listing what does not agree with the invoice."""
+    listed = "\n".join(f"- {problem}" for problem in problems)
+    return (
+        f"{prompt}\n{json.dumps(answer, ensure_ascii=False)}\n\n"
+        f"That answer has these problems:\n{listed}\n\n"
+        "Read the invoice text again and return the complete corrected JSON object. "
+        "Copy numbers exactly as printed; never calculate or invent a value.\n\nCorrected JSON output:"
     )
-    response = (result.get("response") or "").strip()
-    if not response:
-        done_reason = result.get("done_reason") or result.get("done")
-        details = json.dumps(
-            {k: result.get(k) for k in ("model", "done", "done_reason", "total_duration", "load_duration", "prompt_eval_count", "eval_count") if k in result},
-            ensure_ascii=False,
-            indent=2,
-        )
-        raise RuntimeError(
-            f"Ollama model '{llm['model']}' returned no text content"
-            f"{f' (done_reason={done_reason})' if done_reason is not None else ''}.\n\n"
-            "This usually means the model is too small, stuck in reasoning mode, or not suitable for JSON extraction.\n"
-            "Try qwen2.5:7b, qwen3:8b, qwen3.5:9b, or ministral-3:3b.\n\n"
-            f"Ollama response metadata:\n{details}"
-        )
-    return response
 
 
-def _run_openai_compatible(prompt: str, llm: dict) -> str:
-    print(f"  Sending to {llm['label']} ({llm['model']}) at {llm['base_url']}...")
-    result = _request_json(
-        urljoin(llm["base_url"] + "/", "chat/completions"),
-        {
-            "model": llm["model"],
-            "messages": [
-                {"role": "user", "content": prompt},
-            ],
-            "temperature": 0,
-            "max_tokens": 2048,
-            "stream": False,
-        },
-        api_key=llm["api_key"],
-        timeout=300,
-    )
-    choices = result.get("choices") or []
-    if not choices:
-        raise RuntimeError(f"{llm['label']} returned no choices.")
-    choice = choices[0]
-    message = choice.get("message") or {}
-    return message.get("content") or choice.get("text") or ""
+# ── Response parsing ──────────────────────────────────────────────────────────
 
-
-def _extract_openai_response_text(result: dict) -> str:
-    text = result.get("output_text")
-    if isinstance(text, str) and text.strip():
-        return text.strip()
-
-    parts = []
-    for item in result.get("output") or []:
-        for content in item.get("content") or []:
-            if isinstance(content, dict):
-                value = content.get("text") or content.get("output_text")
-                if isinstance(value, str) and value:
-                    parts.append(value)
-    return "\n".join(parts).strip()
-
-
-def _run_openai_responses(prompt: str, llm: dict) -> str:
-    if not llm.get("api_key"):
-        raise RuntimeError(
-            f"{llm['label']} needs an API key. Enter one in the API key field or set "
-            f"{llm.get('api_key_env') or 'OPENAI_API_KEY'}."
-        )
-    print(f"  Sending to {llm['label']} ({llm['model']}) at {llm['base_url']}...")
-    result = _request_json(
-        urljoin(llm["base_url"] + "/", "responses"),
-        {
-            "model": llm["model"],
-            "input": prompt,
-            "max_output_tokens": 2048,
-        },
-        api_key=llm["api_key"],
-        timeout=300,
-    )
-    response = _extract_openai_response_text(result)
-    if not response:
-        raise RuntimeError(f"{llm['label']} returned no text content.")
-    return response
-
-
-def run_llm(prompt: str, model_path: str | dict, llm_config: dict | None = None) -> str:
-    """Run the LLM through Ollama or an OpenAI-compatible server."""
-    if isinstance(model_path, dict):
-        llm = normalise_llm_config(model_path)
-    else:
-        llm = normalise_llm_config(llm_config, model_path)
-
-    try:
-        if llm["api_kind"] == "ollama":
-            return _run_ollama(prompt, llm)
-        if llm["api_kind"] == "openai_responses":
-            return _run_openai_responses(prompt, llm)
-        return _run_openai_compatible(prompt, llm)
-    except Exception as e:
-        if llm["api_kind"] == "ollama":
-            hint = (
-                "Make sure Ollama is running. If it is running, try a text model such as "
-                "qwen2.5:7b, qwen3:8b, or ministral-3:3b. Vision, embedding, and coder "
-                "models are not recommended for this text-only invoice prompt."
-            )
-        elif llm["api_kind"] == "openai_responses":
-            hint = (
-                "Make sure the API key is valid and the selected model is available to your OpenAI project. "
-                "The hosted OpenAI provider uses the Responses API."
-            )
-        else:
-            hint = (
-                f"Make sure {llm['label']} is running and serving an OpenAI-compatible API at "
-                f"{llm['base_url']}."
-            )
-        raise RuntimeError(f"Could not connect to {llm['label']}: {e}\n\n{hint}")
 def parse_llm_response(response_text: str) -> dict:
     """
     Extract JSON from LLM output, tolerating:
@@ -926,17 +657,23 @@ def parse_llm_response(response_text: str) -> dict:
     - Vision model image tokens and multimodal artifacts
     - Empty or refused responses
     """
-    import re
-
     text = response_text.strip()
     print(f"  LLM returned {len(text)} chars")
-    print(f"  Preview: {text[:200]}")
 
     if not text:
         raise ValueError("LLM returned empty response. Is the model running?")
 
     # Strip <think>...</think> reasoning blocks (qwen3, deepseek-r1, etc.)
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+
+    # Well-formed JSON needs no repairs; those could damage URLs or markup in values.
+    start = text.find("{")
+    if start != -1:
+        try:
+            result, _end = json.JSONDecoder().raw_decode(text[start:])
+            return result
+        except json.JSONDecodeError:
+            pass
 
     # Strip vision model artifacts: image tokens, special tokens
     text = re.sub(r"<image>|<\|image_pad\|>|<\|vision_start\|>.*?<\|vision_end\|>",
@@ -952,7 +689,7 @@ def parse_llm_response(response_text: str) -> dict:
         raise ValueError(
             "LLM response was empty after stripping reasoning/vision tokens.\n"
             "This model may not support text-only invoice extraction.\n"
-            "Try ministral-3:3b or qwen2.5:0.5b instead."
+            "Try ministral-3:3b or qwen3.5:4b instead."
         )
 
     # Find outermost { ... } block
@@ -980,7 +717,7 @@ def parse_llm_response(response_text: str) -> dict:
     raw = re.sub(r',\s*([}\]])', r'\1', raw)
 
     # Remove // line comments
-    raw = re.sub(r'//[^\n]*', '', raw)
+    raw = re.sub(r'(?<!:)//[^\n]*', '', raw)
 
     # Replace Python None/True/False
     raw = re.sub(r'\bNone\b', 'null', raw)
@@ -997,11 +734,14 @@ def parse_llm_response(response_text: str) -> dict:
 
 # ── Main extraction pipeline ──────────────────────────────────────────────────
 
-def extract_invoice(file_path: str, model_path: str | dict, llm_config: dict | None = None) -> dict:
+def extract_invoice(file_path: str, llm_config: dict | None = None) -> dict:
     """
     Full pipeline: file → text → LLM → dict
     Returns the extracted fields as a Python dict.
     """
+    llm = normalise_llm_config(llm_config)
+    structured = supports_schema(llm)
+
     print(f"\n[1/3] Extracting text from: {file_path}")
     raw_text = extract_text(file_path)
 
@@ -1009,15 +749,24 @@ def extract_invoice(file_path: str, model_path: str | dict, llm_config: dict | N
         raise ValueError("No text could be extracted from the file.")
 
     print(f"  Extracted {len(raw_text)} characters")
-    print(f"\n[2/3] Building prompt and running LLM...")
-    examples = get_relevant_examples(raw_text)
-    print(f"  Using {len(examples)} correction example(s) from store")
+    print("\n[2/3] Building prompt and running LLM...")
+    prompt = build_prompt(raw_text, structured)
+    schema = INVOICE_JSON_SCHEMA if structured else None
 
-    prompt = build_prompt(raw_text)
-    response = run_llm(prompt, model_path, llm_config)
+    def ask(question: str) -> tuple[dict, list[str]]:
+        answer = reconcile(_blank_to_none(parse_llm_response(run_llm(question, llm, schema))), raw_text)
+        return answer, extraction_problems(answer, raw_text)
 
-    print(f"\n[3/3] Parsing LLM response...")
-    result = parse_llm_response(response)
+    result, problems = ask(prompt)
+    if problems:
+        # One second look, with the contradictions spelled out. Keep the better answer.
+        print(f"\n[3/3] Checking {len(problems)} problem(s) with a second look...")
+        try:
+            second, remaining = ask(build_review_prompt(prompt, result, problems))
+            if len(remaining) < len(problems):
+                result = second
+        except (RuntimeError, ValueError) as exc:
+            print(f"  Second look failed, keeping the first answer: {exc}")
 
     # Attach raw text so we can save it if user makes corrections
     result["_raw_text"] = raw_text

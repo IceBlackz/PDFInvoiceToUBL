@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 import json
 import platform
 import re
-import tempfile
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+
+from app_paths import USER_DATA_DIR
 
 
 DEFAULT_RELEASE_REPO = "IceBlackz/PDFInvoiceToUBL"
@@ -26,6 +28,7 @@ class ReleaseAsset:
     name: str
     download_url: str
     size: int = 0
+    sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -35,6 +38,7 @@ class UpdateInfo:
     release_url: str
     notes: str
     asset: ReleaseAsset | None
+    verification_error: str = ""
 
 
 def normalise_version(version: str) -> str:
@@ -106,6 +110,25 @@ def fetch_json(url: str, timeout: float = 8.0) -> dict:
         raise UpdateError(f"Could not check for updates: {exc}") from exc
 
 
+def fetch_text(url: str, timeout: float = 8.0) -> str:
+    request = Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            return response.read().decode("utf-8")
+    except (HTTPError, URLError, TimeoutError, OSError, UnicodeDecodeError) as exc:
+        raise UpdateError(f"Could not fetch update checksums: {exc}") from exc
+
+
+def checksum_for_asset(manifest: str, asset_name: str) -> str:
+    """Return an expected SHA-256 from a standard SHA256SUMS file."""
+
+    for line in manifest.splitlines():
+        match = re.match(r"^([a-fA-F0-9]{64})\s+\*?(.+?)\s*$", line)
+        if match and match.group(2) == asset_name:
+            return match.group(1).lower()
+    return ""
+
+
 def check_for_update(current_version: str, repo: str = DEFAULT_RELEASE_REPO, timeout: float = 8.0) -> UpdateInfo | None:
     """Return update information when the latest GitHub Release is newer."""
 
@@ -123,26 +146,59 @@ def check_for_update(current_version: str, repo: str = DEFAULT_RELEASE_REPO, tim
         for asset in release.get("assets", [])
         if asset.get("browser_download_url")
     ]
+    selected = select_platform_asset(assets)
+    verification_error = ""
+    if selected:
+        manifest = next((asset for asset in assets if asset.name.upper() == "SHA256SUMS.TXT"), None)
+        if not manifest:
+            verification_error = "This release has no SHA256SUMS.txt file, so its installer cannot be verified."
+            selected = None
+        else:
+            try:
+                checksum = checksum_for_asset(fetch_text(manifest.download_url, timeout), selected.name)
+            except UpdateError as exc:
+                checksum = ""
+                verification_error = str(exc)
+            if not checksum and not verification_error:
+                verification_error = f"No SHA-256 checksum was found for {selected.name}."
+            if checksum:
+                selected = ReleaseAsset(selected.name, selected.download_url, selected.size, checksum)
+            else:
+                selected = None
     return UpdateInfo(
         version=latest,
         title=str(release.get("name") or f"Version {latest}"),
         release_url=str(release.get("html_url") or f"https://github.com/{repo}/releases/latest"),
         notes=str(release.get("body") or ""),
-        asset=select_platform_asset(assets),
+        asset=selected,
+        verification_error=verification_error,
     )
 
 
 def download_asset(asset: ReleaseAsset, destination_dir: Path | None = None, timeout: float = 45.0) -> Path:
-    """Download a release asset and return the local installer path."""
+    """Download a verified release asset and return the local installer path."""
 
-    target_dir = Path(destination_dir or tempfile.gettempdir())
+    if not re.fullmatch(r"[a-fA-F0-9]{64}", asset.sha256):
+        raise UpdateError("Refusing to download an installer without a valid SHA-256 checksum.")
+
+    target_dir = Path(destination_dir or USER_DATA_DIR / "updates")
     target_dir.mkdir(parents=True, exist_ok=True)
     safe_name = re.sub(r"[^A-Za-z0-9._ -]", "_", asset.name).strip() or "InvoiceAI-update"
     target = target_dir / safe_name
+    partial = target.with_suffix(target.suffix + ".part")
     request = Request(asset.download_url, headers={"User-Agent": USER_AGENT})
     try:
         with urlopen(request, timeout=timeout) as response:
-            target.write_bytes(response.read())
+            digest = sha256()
+            with partial.open("wb") as output:
+                while chunk := response.read(1024 * 1024):
+                    output.write(chunk)
+                    digest.update(chunk)
+        if digest.hexdigest().lower() != asset.sha256.lower():
+            partial.unlink(missing_ok=True)
+            raise UpdateError(f"Downloaded installer checksum did not match {asset.name}.")
+        partial.replace(target)
     except (HTTPError, URLError, TimeoutError, OSError) as exc:
+        partial.unlink(missing_ok=True)
         raise UpdateError(f"Could not download update: {exc}") from exc
     return target

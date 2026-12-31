@@ -3,19 +3,19 @@ correct.py  –  Interactive correction tool with undo, suggestions, and multi-V
 
 Usage:
     python correct.py invoice.pdf
-    python correct.py invoice.pdf --model ignored
+    python correct.py invoice.pdf --model claude-opus-5-6
 """
 
 import argparse
 import copy
-import json
 import re
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from extractor import extract_invoice, save_correction, load_corrections, extract_text
+from extractor import extract_invoice, save_correction, load_corrections
+from llm_settings import load_llm_settings
 from ubl_builder import write_ubl
 
 # ── Colour helpers ────────────────────────────────────────────────────────────
@@ -36,7 +36,6 @@ def find_candidates(raw_text: str, field_key: str) -> list:
     Scan the raw invoice text for values that look like they could
     belong to the given field. Returns up to 5 suggestions.
     """
-    import re
     candidates = []
 
     patterns = {
@@ -139,11 +138,14 @@ HEADER_FIELDS = [
     ("supplier_iban",    "Supplier IBAN"),
     ("supplier_bic",     "Supplier BIC"),
     ("buyer_name",       "Buyer name"),
+    ("buyer_kvk",        "Buyer KvK (chamber of commerce)"),
     ("buyer_vat",        "Buyer VAT number"),
     ("buyer_address",    "Buyer street address"),
     ("buyer_postcode",   "Buyer postcode"),
     ("buyer_city",       "Buyer city"),
     ("order_ref",        "Order reference"),
+    ("preceding_invoice_ref", "Original invoice number (credit notes)"),
+    ("zero_vat_reason",  "Reason for 0% VAT (AE, K, G, E or Z)"),
     ("subtotal",         "Subtotal (before invoice discounts)"),
     ("discount_amount",  "Invoice discount amount"),
     ("total_excl_vat",   "Total excl. VAT (after all discounts)"),
@@ -360,8 +362,8 @@ def show_summary(data: dict):
 def main():
     parser = argparse.ArgumentParser(description="Extract invoice fields and review/correct them")
     parser.add_argument("invoice",       help="Path to invoice PDF or image")
-    parser.add_argument("--model",       default="ignored",
-                        help="Model path (ignored when using Ollama)")
+    parser.add_argument("--model",       default="",
+                        help="Model name (default: the model chosen in the app)")
     parser.add_argument("--output",      default="",
                         help="Output UBL XML path (default: invoicename_ubl.xml)")
     parser.add_argument("--skip-items",  action="store_true",
@@ -375,7 +377,7 @@ def main():
     print(f"Correction examples in store: {len(load_corrections())}")
 
     # ── Extract ───────────────────────────────────────────────────────────────
-    extracted = extract_invoice(invoice_path, args.model)
+    extracted = extract_invoice(invoice_path, load_llm_settings(model=args.model))
     raw_text  = extracted.pop("_raw_text", "")
 
     print(f"\n{green('✓')} Extraction complete. Starting review...\n")

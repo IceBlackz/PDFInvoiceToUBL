@@ -18,8 +18,8 @@ Before creating a release:
 5. Tag and push the release:
 
 ```powershell
-git tag v0.11.0
-git push origin v0.11.0
+git tag v0.12.0
+git push origin v0.12.0
 ```
 
 The `Build Installers` workflow builds both installers and publishes them to the tagged GitHub Release.
@@ -41,7 +41,7 @@ Build locally from PowerShell:
 Output:
 
 ```text
-release\InvoiceAI-0.11.0-windows-x64-setup.exe
+release\InvoiceAI-0.12.0-windows-x64-setup.exe
 ```
 
 The setup installs `InvoiceAI.exe`, release notes, license text, Start Menu shortcut, and an optional desktop shortcut.
@@ -63,13 +63,13 @@ bash packaging/linux/build_deb.sh
 Output:
 
 ```text
-release/invoice-ai-ubl_0.11.0_amd64.deb
+release/invoice-ai-ubl_0.12.0_amd64.deb
 ```
 
 Install:
 
 ```bash
-sudo apt install ./release/invoice-ai-ubl_0.11.0_amd64.deb
+sudo apt install ./release/invoice-ai-ubl_0.12.0_amd64.deb
 ```
 
 Run:

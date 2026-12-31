@@ -1,10 +1,17 @@
 # Release Notes
 
-## Unreleased
+## 0.12.0 - My Company
 
 ### Added
 
 - My company: enter your own details once. On invoices addressed to you, the app fills in the missing VAT and KvK number, corrects the buyer name, and no longer takes your company for the supplier.
+
+### Fixed
+
+- A summary per product group could be added as extra invoice lines.
+- The total including VAT could be taken for the total excluding VAT.
+- VAT rows that contradicted the printed totals are corrected when the invoice shows the right amounts.
+- The KvK number is also recognised when it is printed as a trade register number (Handelsregister).
 
 ## 0.11.0 - Cloud AI
 

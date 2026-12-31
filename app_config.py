@@ -11,7 +11,7 @@ from app_paths import data_file, load_json, save_json
 
 APP_DIR = Path(__file__).parent
 CONFIG_FILE = data_file("config.json", ".invoice_ai_config.json")
-APP_VERSION = "0.11.0"
+APP_VERSION = "0.12.0"
 RELEASE_NOTES_FILE = APP_DIR / "RELEASE_NOTES.md"
 
 

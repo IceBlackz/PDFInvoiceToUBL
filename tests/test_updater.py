@@ -59,9 +59,10 @@ class UpdaterAssetTests(unittest.TestCase):
         self.assertIsNotNone(asset)
         self.assertTrue(asset.name.endswith(".deb"))
 
+    @patch("updater.platform.system", return_value="Windows")
     @patch("updater.fetch_text")
     @patch("updater.fetch_json")
-    def test_check_for_update_uses_verified_release_asset(self, fetch_json, fetch_text):
+    def test_check_for_update_uses_verified_release_asset(self, fetch_json, fetch_text, _system):
         digest = "b" * 64
         fetch_text.return_value = f"{digest}  InvoiceAI-1.0.0-windows-x64-setup.exe\n"
         fetch_json.return_value = {
